@@ -76,6 +76,22 @@ class ReadyAlertTest(unittest.TestCase):
             self.assertEqual(monitor.run(), 0)
         self.assertFalse(os.path.exists(monitor.STATE_FILE + ".failures"))
 
+    def test_gateway_probe_blip_is_silent(self):
+        # One slow gateway probe marks delivery_unconfigured; the next probe is healthy again.
+        self.run_at(0, "outage", ["delivery_unconfigured"])
+        self.run_at(5, "healthy", [])
+        self.assertEqual(self.sent, [])
+
+    def test_gateway_outage_alerts_after_grace_and_recovers(self):
+        self.run_at(0, "outage", ["delivery_unconfigured"])
+        self.run_at(10, "outage", ["delivery_unconfigured"])
+        self.assertEqual(self.sent, [])
+        self.run_at(15, "outage", ["delivery_unconfigured"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("gateway de entrega sem resposta", self.sent[0][1])
+        self.run_at(20, "healthy", [])
+        self.assertEqual(self.sent[-1][0], "UOL normalizado")
+
     def test_pending_items_without_release_alert_at_once(self):
         self.run_at(0, "degraded", ["dead_letters"])
         self.assertEqual(len(self.sent), 1)

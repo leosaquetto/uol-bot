@@ -18,6 +18,10 @@ STATE_FILE = os.environ.get('STATE_FILE', '/var/lib/uol-ready-monitor/state.json
 # false "UOL: outage" during the 18/11 release; it only alerts if it lasts past its grace.
 SOFT_GRACE = {
     'maintenance_deferred': int(os.environ.get('SOFT_GRACE_SECONDS', str(2 * 3600))),
+    # 30/11 21:25 UTC: one gateway probe took 6.5 s, the Worker's 5 s timeout marked it down, and
+    # delivery_unconfigured alerted "outage" at once. The next probe answered in 2 ms. A real
+    # gateway outage outlasts this grace (the monitor runs every 5 min, so it alerts after ~15 min).
+    'delivery_unconfigured': int(os.environ.get('DELIVERY_GRACE_SECONDS', str(15 * 60))),
     'version_mismatch': int(os.environ.get('VERSION_GRACE_SECONDS', str(15 * 60))),
 }
 SOFT_REASONS = set(SOFT_GRACE)
@@ -77,12 +81,14 @@ def main():
                   'softSignature': soft_key, 'softSince': since})
             return
         cause = ('versão nova sem propagar' if 'version_mismatch' in reasons
+                 else 'gateway de entrega sem resposta' if 'delivery_unconfigured' in reasons
                  else 'proteção de cota que não liberou')
         reasons_note = f"\nHá {int((now - since) // 60)} min ({cause})."
     else:
         reasons_note = ''
     if state == 'healthy':
-        if previous is not None:
+        # Only recovery from an announced problem; a blip that never alerted stays silent.
+        if (previous or {}).get('state') not in (None, 'healthy'):
             notify(f'uol-ready-{signature}-{os.urandom(4).hex()}', 'UOL normalizado', 'O Worker e o gateway UOL voltaram ao normal.')
     else:
         snap = result.get('snapshot') or {}
