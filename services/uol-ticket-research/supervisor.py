@@ -20,6 +20,12 @@ from trial import atomic_json
 SERVICES = ('uol-instagram-monitor', 'uol-instagram-push', 'beeper-preview-gateway', 'saquetto-drops')
 # An open problem is repeated once a day: a single missed notice must not silence it forever.
 REMINDER_SECONDS = 86400
+# The phone notification is the trigger that actually delivers Stories: warn when it goes quiet.
+PHONE_SILENCE_SECONDS = 72 * 3600
+# Rejections of the server receiver stop mattering after a quiet week.
+REJECTION_QUIET_SECONDS = 7 * 86400
+# Sparse sources: one observation newer than the failure is the whole evidence.
+SINGLE_EVIDENCE = ('phone_silent', 'push_rejections')
 MAX_ATTEMPTS = 20
 RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
@@ -108,7 +114,14 @@ def push_summary(directory):
                     if (key in PUSH_DIAGNOSTIC_KEYS and type(count) is int and count >= 0
                             and isinstance(last_at, (int, float)) and 0 <= last_at < 1e15):
                         diagnostics[key] = {'count': count, 'lastEpoch': last_at / 1000}
-        return {'status': receiver[0] if receiver else 'starting',
+            signals = {}
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signals'").fetchone():
+                phone = db.execute("SELECT max(received_at) FROM signals WHERE profile='clubeuol' "
+                                   "AND evidence='external_notification'").fetchone()[0]
+                native = db.execute("SELECT count(*) FROM signals WHERE profile='clubeuol' "
+                                    "AND evidence!='external_notification'").fetchone()[0]
+                signals = {'lastPhoneEpoch': phone / 1000 if phone else None, 'serverStories': native}
+        return {'status': receiver[0] if receiver else 'starting', 'signals': signals,
                 'observedEpoch': receiver[1] / 1000 if receiver else None,
                 'eventCount': row[0], 'pendingCount': row[1], 'payloadBytes': row[2],
                 'diagnosticsStatus': 'available' if has_diagnostics else 'legacy_unavailable',
@@ -240,6 +253,10 @@ class Supervisor:
                for key, item in diagnostics.items() if key in PUSH_REJECTION_KEYS)
         if recent_rejection and not self.can_recover('push_rejections', sources, now):
             add('push_rejections', 'Instagram push: recepção registrou descarte, falha de interpretação ou ACK. Revisar os contadores protegidos.')
+        phone = (push.get('signals') or {}).get('lastPhoneEpoch')
+        if isinstance(phone, (int, float)) and now - phone > PHONE_SILENCE_SECONDS:
+            add('phone_silent', 'Stories: o aviso do iPhone não dispara há mais de 72 horas. Conferir o Atalho e as '
+                'notificações; sem ele nenhum Story é buscado.', True)
         settlement = status.get('pushSettlement') or {}
         exhausted = settlement.get('exhaustedBatches')
         seen_exhausted = self.state.get('pushSettlementExhaustedSeen', 0)
@@ -323,7 +340,12 @@ class Supervisor:
         if key in ('push_connection', 'push_blocked'):
             seen = push.get('observedEpoch')
             return push.get('status') == 'connected' and seen is not None and -60 <= now - seen <= 600
+        if key == 'phone_silent':
+            phone = (push.get('signals') or {}).get('lastPhoneEpoch')
+            return isinstance(phone, (int, float)) and -60 <= now - phone <= PHONE_SILENCE_SECONDS
         if key == 'push_rejections':
+            if self.rejections_quiet(push, now):
+                return True
             diagnostics = push.get('diagnostics') or {}
             rejected = [item.get('lastEpoch') for name, item in diagnostics.items()
                         if name in PUSH_REJECTION_KEYS and isinstance(item, dict)
@@ -347,7 +369,8 @@ class Supervisor:
         if key == 'push_settlement':
             settlement = status.get('pushSettlement') or {}
             count = settlement.get('exhaustedBatches')
-            return (settlement.get('status') == 'matched_exact' and type(count) is int
+            # A later batch that finished well proves the pipeline works again, exact match or phone hint.
+            return (settlement.get('status') in ('matched_exact', 'external_hint_processed') and type(count) is int
                     and count >= self.state.get('pushSettlementExhaustedSeen', 0))
         if key in ('instagram_auth', 'instagram_collection'):
             return status.get('sourceStatus') in ('found', 'empty')
@@ -416,6 +439,19 @@ class Supervisor:
                 pending = kept + [last]
             self.state['outbox'] = protected + pending
 
+    @staticmethod
+    def phone_batch(sources):
+        return ((sources.get('status') or {}).get('pushSettlement') or {}).get('status') == 'external_hint_processed'
+
+    def rejections_quiet(self, push, now):
+        diagnostics = push.get('diagnostics') or {}
+        rejected = [item.get('lastEpoch') for name, item in diagnostics.items()
+                    if name in PUSH_REJECTION_KEYS and isinstance(item, dict)
+                    and isinstance(item.get('lastEpoch'), (int, float))]
+        observed = push.get('observedEpoch')
+        return (bool(rejected) and now - max(rejected) >= REJECTION_QUIET_SECONDS and push.get('status') == 'connected'
+                and isinstance(observed, (int, float)) and -60 <= now - observed <= 600)
+
     def recovery_evidence(self, key, sources, now):
         """Timestamp of an affirmative observation, never the timer invocation alone."""
         if not self.can_recover(key, sources, now):
@@ -425,7 +461,11 @@ class Supervisor:
             return now  # These are synchronous systemctl/statvfs observations.
         if key == 'monitor_loop':
             return instant(sources.get('loop', {}).get('loopAliveAt') or status.get('loopAliveAt'))
-        if key.startswith('push_') and key != 'push_settlement' or key.startswith('capacity:'):
+        if key == 'phone_silent':
+            return (push.get('signals') or {}).get('lastPhoneEpoch')
+        if key == 'push_settlement' and self.phone_batch(sources):
+            return instant((status.get('pushSettlement') or {}).get('finishedAt'))
+        if key.startswith('push_') or key.startswith('capacity:'):
             seen = push.get('observedEpoch')
             return seen if isinstance(seen, (int, float)) and -60 <= now - seen <= 600 else None
         if key in ('instagram_auth', 'instagram_collection'):
@@ -448,6 +488,8 @@ class Supervisor:
                 or failed is None or evidence <= failed):
             old.pop('recovery', None)
             return False
+        if key in SINGLE_EVIDENCE or key == 'push_settlement' and self.phone_batch(sources):
+            return True
         recovery = old.get('recovery') or {}
         checked = instant(recovery.get('lastCheckedAt'))
         since = instant(recovery.get('since'))
@@ -509,8 +551,17 @@ class Supervisor:
                                         + str(old.get('message', key))[:200], bool(old.get('critical'))))
                         old['lastNoticeAt'] = iso(now)
                     continue
-                changes.append(('RECUPERADO: ' + key.split(':', 1)[0] + ' voltou a apresentar evidência de funcionamento.', True))
+                if key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
+                    changes.append(('ENCERRADO: o receptor do servidor está há 7 dias sem novos descartes. Isso não '
+                                    'comprova que ele receba Stories.', False))
+                else:
+                    changes.append(('RECUPERADO: ' + key.split(':', 1)[0] + ' voltou a apresentar evidência de funcionamento.', True))
                 old.update(active=False, recoveredAt=iso(now))
+        # First proof that the server receiver delivers a Story on its own.
+        served = (sources.get('push', {}).get('signals') or {}).get('serverStories')
+        if type(served) is int and served > self.state.get('serverStoriesSeen', 0):
+            changes.append(('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.', True))
+            self.state['serverStoriesSeen'] = served
         # Retain only current incidents and recent recoveries; the notification
         # outbox keeps its independent bounded delivery evidence.
         self.state['incidents'] = {key: value for key, value in previous.items()

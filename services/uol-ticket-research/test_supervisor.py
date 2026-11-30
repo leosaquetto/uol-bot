@@ -1,6 +1,7 @@
 import datetime as dt
 from contextlib import closing
 import json
+import sqlite3
 import os
 from pathlib import Path
 import tempfile
@@ -292,6 +293,72 @@ class SupervisorTests(unittest.TestCase):
             self.assertIn('credential:analytics-read:' + key, self.supervisor.state['incidents'])
             self.assertNotIn('RECUPERADO', self.sent[-1]['message'])
             self.assertEqual(len(self.sent), notices)
+
+    def tick(self, sources, hours=0):
+        self.now += hours * 3600 + 120
+        sources['loop']['loopAliveAt'] = iso(self.now)
+        sources['status']['lastSuccessAt'] = iso(self.now)
+        sources['push']['observedEpoch'] = self.now
+        sources['usage']['lastSample'] = {'observedAt': iso(self.now), 'day': iso(self.now)[:10]}
+        sources['usage']['lastPublishedAt'] = iso(self.now)
+        self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+        self.supervisor.run_once(sources)
+
+    def test_quiet_phone_warns_and_one_new_signal_closes_it(self):
+        sources = self.healthy()
+        sources['push']['signals'] = {'lastPhoneEpoch': self.now - 71 * 3600, 'serverStories': 0}
+        self.tick(sources)
+        self.assertFalse(self.sent)
+        self.tick(sources, hours=2)
+        self.assertIn('iPhone não dispara há mais de 72 horas', self.sent[-1]['message'])
+        sources['push']['signals']['lastPhoneEpoch'] = self.now + 60
+        self.tick(sources)
+        self.assertIn('RECUPERADO: phone_silent', self.sent[-1]['message'])
+
+    def test_first_server_story_is_announced_once(self):
+        sources = self.healthy()
+        sources['push']['signals'] = {'lastPhoneEpoch': self.now, 'serverStories': 1}
+        self.tick(sources)
+        self.tick(sources)
+        self.assertEqual(sum('sem depender do iPhone' in x['message'] for x in self.sent), 1)
+
+    def test_exhausted_batch_closes_after_a_later_phone_batch(self):
+        self.supervisor.state['incidents']['push_settlement'] = {'message': 'm', 'critical': False, 'active': True,
+            'openedAt': iso(self.now - 86400), 'lastNoticeAt': iso(self.now), 'lastFailureAt': iso(self.now - 3600)}
+        sources = self.healthy()
+        sources['status']['pushSettlement'] = {'status': 'external_hint_processed', 'exhaustedBatches': 0,
+                                               'finishedAt': iso(self.now - 7200)}
+        self.tick(sources)
+        self.assertTrue(self.supervisor.state['incidents']['push_settlement']['active'])
+        sources['status']['pushSettlement']['finishedAt'] = iso(self.now)
+        self.tick(sources)
+        self.assertFalse(self.supervisor.state['incidents']['push_settlement']['active'])
+
+    def test_old_rejections_close_after_a_quiet_week_without_claiming_success(self):
+        self.supervisor.state['incidents']['push_rejections'] = {'message': 'm', 'critical': False, 'active': True,
+            'openedAt': iso(self.now - 40 * 86400), 'lastNoticeAt': iso(self.now)}
+        sources = self.healthy()
+        sources['push']['diagnosticsStatus'] = 'available'
+        sources['push']['diagnostics'] = {'notifications_ignored_classification': {'count': 6, 'lastEpoch': self.now - 6 * 86400}}
+        self.tick(sources)
+        self.assertTrue(self.supervisor.state['incidents']['push_rejections']['active'])
+        self.tick(sources, hours=25)
+        self.assertFalse(self.supervisor.state['incidents']['push_rejections']['active'])
+        self.assertIn('ENCERRADO', self.sent[-1]['message'])
+        self.assertIn('não comprova', self.sent[-1]['message'])
+
+    def test_push_summary_reports_phone_and_server_signals(self):
+        path = self.root / 'push.sqlite'
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("CREATE TABLE receiver_state(id INTEGER PRIMARY KEY,status TEXT,observed_at INTEGER);"
+                "CREATE TABLE push_events(state TEXT,packet BLOB);"
+                "CREATE TABLE signals(seq INTEGER PRIMARY KEY,received_at INTEGER,profile TEXT,evidence TEXT);"
+                "INSERT INTO signals VALUES(1,5000,'clubeuol','external_notification');"
+                "INSERT INTO signals VALUES(2,9000,'clubeuol','story_uri');"
+                "INSERT INTO signals VALUES(3,99000,'outro','external_notification');")
+            db.commit()
+        os.chmod(path, 0o600)
+        self.assertEqual(push_summary(self.root)['signals'], {'lastPhoneEpoch': 5.0, 'serverStories': 1})
 
     def test_open_problem_is_repeated_once_a_day(self):
         bad = self.healthy()

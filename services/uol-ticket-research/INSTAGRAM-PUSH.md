@@ -104,3 +104,9 @@ A sessão continua sendo atualizada pelo cookie jar do coletor. Um desafio de lo
 Testes focados: `python3 -B -m unittest test_monitor.py` e `node --test push/test.mjs`. Cobrem commits antes de ACK, replay/reinício, criptografia, identidade, reconexão, inscrição sem substituição, resposta ambígua, consumo de sequência, backoff, gate e segurança de trinta minutos em perda de socket. Não enviam mensagens reais nem fazem resgates.
 
 Rollback: preservar `push.sqlite`, `monitor.sqlite`, inscrição, sessões e recibos; trocar somente código/configuração compatíveis. Retirar `pushMode` ou restaurar `pilot` reativa polling e exige nova decisão do usuário. Se a versão antiga não suportar `push_only` e os limites do lote durável, manter o monitor parado até uma versão compatível, com o receptor push preservado. Não restaurar banco antigo sobre eventos novos, cancelar a inscrição do X ou substituir cookies/inscrição do navegador.
+
+## Situação em 30/11/2026
+
+- O receptor Web conecta, mas desde 17/10 não recebeu pacote algum e nunca gerou sinal de Story. A investigação de 16/10 ([INSTAGRAM-FBNS.md](INSTAGRAM-FBNS.md)) já registrava DMs recebidas e nenhum Story, mesmo com o aviso no iPhone. Quem dispara a coleta é a notificação do iPhone (`external_notification`).
+- O receptor segue ligado: se um aviso de Story chegar por ele, o sinal entra na mesma fila, dispara a coleta sozinho e o supervisor avisa o dono uma vez.
+- Supervisor: avisa quando o iPhone fica 72 h sem disparar; encerra descartes antigos após 7 dias sem novos, sem afirmar que o receptor funciona; lote esgotado fecha quando um lote posterior do iPhone termina bem.
