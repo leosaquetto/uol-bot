@@ -70,3 +70,15 @@ test("oferta isolada mantém o formato original", () => {
   assert.match(buildBeeperOfferText(offer), /^🚨 2 INGRESSOS: 14\/11/);
   assert.equal(parseGroupedOffers('{"mergedInto":"x"}'), null);
 });
+
+test("datas com prefixo de cópia no nome da imagem agrupam; arte nova ou logotipo do parceiro não", () => {
+  const art = "0122ac3fa7163a24bf276d5a6f853cd0";
+  const show = (date, file, colon = ":") => ({ title: `2 INGRESSOS${colon} ${date}/11 Teatro Claro SP`,
+    link: `${base}/x-${date}`, image_url: `https://cdn.example/beneficios/${file}` });
+  const first = show(26, `6b0728ec39d07_6af72625bece8_${art}.png`);
+  assert.equal(theaterGroupKey(first), theaterGroupKey(show(27, `6b072fc484439_6b0728ec39d07_${art}.png`)));
+  assert.equal(theaterGroupKey(first), theaterGroupKey(show(30, `${art}.png`, "")));
+  assert.notEqual(theaterGroupKey(first), theaterGroupKey(show(27, "205184eee920a26215d406e10d09cf36.png")));
+  const logo = (code) => ({ title: "2 INGRESSOS: 26/11 Arena", link: `${base}/${code}-show-${code}`, partner_image_url: "logo.png" });
+  assert.notEqual(theaterGroupKey(logo("pa1")), theaterGroupKey(logo("pa2")));
+});

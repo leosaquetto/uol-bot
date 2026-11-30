@@ -97,7 +97,7 @@ import {
 } from "./discord-detail.js";
 import { renderDashboard } from "./dashboard.js";
 import {
-  buildGroupedOffers, isTheaterHeld, isTheaterLink, parseGroupedOffers, theaterGroupKey,
+  buildGroupedOffers, groupSignature, isGroupableOffer, isTheaterHeld, isTheaterLink, parseGroupedOffers, theaterGroupKey,
   theaterHoldUntil,
 } from "./theater-group.js";
 import { imageCircuitCooldownMinutes, nextImageCircuitState } from "./image-strategy.js";
@@ -4501,25 +4501,27 @@ export class UolTelegramShadow extends DurableObject {
          AND main_sent_at = '' AND canal2_sent_at = '' AND discord_sent_at = ''
          AND main_delivery_attempts = 0 AND discord_delivery_attempts = 0
          AND main_delivery_in_flight_at = '' AND discord_delivery_in_flight_at = ''
-         AND lower(link) LIKE '%/campanhasdeingresso/%teatro%'
+         AND lower(link) LIKE '%/campanhasdeingresso/%'
          AND first_seen_at >= ?`,
       current.id, generation, horizon,
-    ).toArray().filter(row => isTheaterLink(row.link) && theaterGroupKey(row) === key);
+    ).toArray().filter(row => isGroupableOffer(row) &&
+      isTheaterLink(row.link) === isTheaterLink(current.link) && theaterGroupKey(row) === key);
     if (!siblings.length) return current;
     const members = [current, ...siblings];
     const ordered = members.sort((left, right) => (
       String(left.first_seen_at).localeCompare(String(right.first_seen_at)) ||
       String(left.id).localeCompare(String(right.id))
     ));
-    // A mais antiga lidera; as demais aguardam que ela as absorva.
-    if (ordered[0].id !== current.id) return null;
+    // No teatro a mais antiga lidera e as demais aguardam. Show nunca espera: quem chega à vez
+    // lidera e leva as outras junto, porque o link precisa sair o quanto antes.
+    if (isTheaterLink(current.link) && ordered[0].id !== current.id) return null;
     const group = buildGroupedOffers(ordered);
     const nowIso = now.toISOString();
     this.sqlExec(
       "UPDATE offers SET group_items_json = ? WHERE id = ? AND group_items_json = ''",
       JSON.stringify(group), current.id,
     );
-    for (const follower of ordered.slice(1)) {
+    for (const follower of ordered.filter((row) => row.id !== current.id)) {
       this.sqlExec(
         `UPDATE offers SET group_items_json = ?, main_sent_at = ?,
            canal2_sent_at = CASE WHEN would_send_canal2 = 1 THEN ? ELSE canal2_sent_at END,
@@ -4534,10 +4536,90 @@ export class UolTelegramShadow extends DurableObject {
         dedupeKey: `${follower.id}|group|${current.id}|${generation}`,
       });
     }
+    this.trackGroupLeader(current.id, nowIso);
     logEvent("info", "uol_theater_group_merged", {
       leaderId: current.id, members: ordered.length,
     });
     return this.sqlExec("SELECT * FROM offers WHERE id = ? LIMIT 1", current.id).toArray()[0];
+  }
+
+  // Líderes dos últimos 7 dias, para acompanhar o esgotamento de cada data sem varrer a tabela.
+  groupLeaders() {
+    try { const value = JSON.parse(this.metadataValue("grouped_leaders") || "[]"); return Array.isArray(value) ? value : []; }
+    catch { return []; }
+  }
+
+  trackGroupLeader(id, at) {
+    const cutoff = new Date(Date.parse(at) - 7 * 86_400_000).toISOString();
+    const kept = this.groupLeaders().filter((entry) => entry.id !== id && entry.at >= cutoff);
+    this.setMetadata("grouped_leaders", JSON.stringify([...kept, { id, at }].slice(-60)));
+  }
+
+  // Copia para o post agrupado o estado de cada data. Grava só quando muda.
+  syncGroupedItemStates() {
+    const groups = [];
+    for (const entry of this.groupLeaders()) {
+      const leader = this.sqlExec("SELECT * FROM offers WHERE id = ? LIMIT 1", entry.id).toArray()[0];
+      let group = null;
+      try { group = JSON.parse(leader?.group_items_json || "null"); } catch {}
+      if (!Array.isArray(group?.items) || group.items.length < 2) continue;
+      const ids = group.items.map((item) => item.id);
+      const states = new Map(this.sqlExec(
+        `SELECT id, status, sold_out_at FROM offers WHERE id IN (${ids.map(() => "?").join(", ")})`, ...ids,
+      ).toArray().map((row) => [row.id, row]));
+      const items = group.items.map(({ soldOutAt: _previous, ...item }) => {
+        const state = states.get(item.id);
+        return state?.status === "sold_out" ? { ...item, soldOutAt: state.sold_out_at } : item;
+      });
+      const next = { ...group, items };
+      if (JSON.stringify(next) !== leader.group_items_json) {
+        leader.group_items_json = JSON.stringify(next);
+        this.sqlExec("UPDATE offers SET group_items_json = ? WHERE id = ?", leader.group_items_json, leader.id);
+      }
+      groups.push({ leader, group: next });
+    }
+    return groups;
+  }
+
+  // Reedita o post agrupado quando alguma data esgota ou volta. O WhatsApp não permite edição.
+  async publishGroupedAvailability() {
+    let edited = 0;
+    for (const { leader, group } of this.syncGroupedItemStates()) {
+      const signature = groupSignature(group.items);
+      if (signature === (group.published || "o".repeat(group.items.length)) || !leader.main_message_id) continue;
+      if (edited >= 2) break;
+      edited += 1;
+      const offer = rowToOffer(leader);
+      const proxyUrl = String(leader.discord_image_proxy_url || "").trim();
+      const view = proxyUrl ? { ...offer, imageUrl: proxyUrl } : offer;
+      // No canal principal a edição mantém o convite aos comentários.
+      const edits = [["main", () => editMainOfferMessage(this.env,
+        { messageId: leader.main_message_id, messageKind: leader.main_message_kind, offer: view })]];
+      if (String(this.env.CANAL2_ID || "") && Number(leader.canal2_message_id) > 0) {
+        edits.push(["canal2", () => editSoldOutMessage(this.env, { chatId: String(this.env.CANAL2_ID),
+          messageId: leader.canal2_message_id, messageKind: leader.main_message_kind, offer: view, soldOutAt: "" })]);
+      }
+      if (leader.discord_message_id && String(this.env.DISCORD_WEBHOOK_URL || "").trim()) {
+        edits.push(["discord", async () => editDiscordOffer(this.env, { messageId: leader.discord_message_id,
+          offer: { ...await this.enrichDiscordOfferForCard(offer), ...(proxyUrl ? { imageUrl: proxyUrl } : {}) },
+          webhookUrl: this.env.DISCORD_WEBHOOK_URL })]);
+      }
+      let failed = false;
+      for (const [target, run] of edits) {
+        try { await run(); }
+        catch (error) {
+          if (isTelegramMessageMissingError(error)) continue;
+          failed = true;
+          logEvent("warn", "uol_group_availability_edit_failed", { offerId: leader.id, target, error: sanitizeError(error) });
+        }
+      }
+      const attempts = failed ? Number(group.editAttempts || 0) + 1 : 0;
+      // Depois de cinco falhas desiste deste estado, para não insistir para sempre.
+      const done = !failed || attempts >= 5;
+      this.sqlExec("UPDATE offers SET group_items_json = ? WHERE id = ?", JSON.stringify({ ...group,
+        ...(done ? { published: signature, editAttempts: 0 } : { editAttempts: attempts }) }), leader.id);
+    }
+    return edited;
   }
 
   // O Discord processa o embed de forma assíncrona: a resposta do envio quase
@@ -4711,9 +4793,9 @@ export class UolTelegramShadow extends DurableObject {
 
     for (let candidate of candidates) {
       try {
-        // Ofertas de teatro ficam retidas e, ao sair, as da mesma peça viram uma
-        // única mensagem em lista. Shows nunca passam por aqui.
-        if (isTheaterLink(candidate.link)) {
+        // Datas do mesmo evento viram uma única mensagem em lista. Só teatro espera as demais;
+        // show agrupa o que já chegou junto, sem atraso.
+        if (isGroupableOffer(candidate)) {
           if (isTheaterHeld(candidate, now, this.env)) continue;
           candidate = this.mergeTheaterGroup(candidate, now, generation);
           if (!candidate) continue;
@@ -5975,6 +6057,11 @@ export class UolTelegramShadow extends DurableObject {
       telegram,
       discordConfiguration(this.env),
     );
+    // Antes de editar a oferta líder, o post agrupado precisa conhecer o estado de cada data.
+    if (this.currentDeliveryMode() === "live") {
+      try { await this.publishGroupedAvailability(); }
+      catch (error) { logEvent("error", "uol_group_availability_failed", { error: sanitizeError(error) }); }
+    }
     const maxAttempts = envNumber(this.env, "DELIVERY_MAX_ATTEMPTS", 10, 1, 50);
     const selectedIds = [...new Set(onlyIds)].filter(Boolean).slice(0, 16);
     const onlyIdsClause = selectedIds.length
@@ -6358,7 +6445,7 @@ export class UolTelegramShadow extends DurableObject {
               o.card_image_url, o.partner_image_url, o.image_url,
               o.first_seen_at, o.delivery_generation,
               o.discord_image_proxy_url, o.discord_message_id,
-              o.discord_image_cache_message_id, o.status, o.sold_out_at, o.restocked_at,
+              o.discord_image_cache_message_id, o.status, o.sold_out_at, o.restocked_at, o.group_items_json,
               d.sold_out_synced_at AS discord_sold_out_synced_at,
               d.sold_out_attempts AS discord_sold_out_attempts,
               d.sold_out_error AS discord_sold_out_error,
@@ -6524,6 +6611,8 @@ export class UolTelegramShadow extends DurableObject {
   }
 
   async processRestockSync(now) {
+    try { this.syncGroupedItemStates(); }
+    catch (error) { logEvent("error", "uol_group_availability_failed", { error: sanitizeError(error) }); }
     if (this.currentDeliveryMode() !== "live") {
       return { mainEdited: 0, canal2Edited: 0, failed: 0 };
     }

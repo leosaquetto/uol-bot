@@ -1,3 +1,4 @@
+import { groupSoldOutAt } from "./theater-group.js";
 import {
   cleanText,
   formatOfferDuration,
@@ -67,7 +68,10 @@ function boundedDiscordDescription(value, maxLength) {
 function groupedLines(offer) {
   const grouped = offer?.groupedOffers?.items?.length > 1 ? offer.groupedOffers : null;
   return grouped
-    ? grouped.items.map((item) => [item.label, item.link].filter(Boolean).join(" ➜ "))
+    ? grouped.items.map((item) => {
+      const line = [item.label, item.link].filter(Boolean).join(" ➜ ");
+      return item.soldOutAt ? `❌ ~~${line}~~ Esgotado` : line;
+    })
     : null;
 }
 
@@ -107,17 +111,19 @@ export function buildDiscordPayload(
   );
   const link = String(offer?.link || "").trim();
   const imageUrl = String(offer?.imageUrl || offer?.cardImageUrl || "").trim();
-  const soldOut = Boolean(String(soldOutAt || "").trim());
+  // Num post agrupado, só está esgotado quando todas as datas estão.
+  const effectiveSoldOutAt = groupLines ? groupSoldOutAt(offer.groupedOffers) : String(soldOutAt || "").trim();
+  const soldOut = Boolean(effectiveSoldOutAt);
   const ticket = isTicketCampaign(offer);
   const decoratedTitle = soldOut ? `[ESGOTADO] ${title}` : title;
   const capturedTime = soldOut
     ? formatOfferTime(offer?.firstSeenAt || offer?.first_seen_at || "")
     : "";
-  const soldOutTime = soldOut ? formatOfferTime(soldOutAt) : "";
+  const soldOutTime = soldOut ? formatOfferTime(effectiveSoldOutAt) : "";
   const soldOutDuration = soldOut
     ? formatOfferDuration(
       publishedAt || offer?.firstSeenAt || offer?.first_seen_at,
-      soldOutAt,
+      effectiveSoldOutAt,
     )
     : "";
   const statusDescription = soldOut
