@@ -92,6 +92,49 @@ def main():
     save({'state': state, 'signature': signature})
 
 
+# The monitor itself can break. After three failed runs in a row it says so, and again once a day while broken.
+FAILURES_BEFORE_NOTICE = 3
+
+
+def report_failure(error):
+    path = STATE_FILE + '.failures'
+    try:
+        with open(path) as handle:
+            record = json.load(handle)
+    except (OSError, ValueError):
+        record = {}
+    record['count'] = record.get('count', 0) + 1
+    if record['count'] >= FAILURES_BEFORE_NOTICE and time.time() - record.get('noticedAt', 0) >= 86400:
+        notify(f'uol-monitor-failed-{os.urandom(4).hex()}', 'UOL: monitor com falha',
+               f"O monitor do UOL falhou {record['count']} vezes seguidas ({type(error).__name__}). "
+               'Enquanto isso, problemas do Worker podem não ser avisados.')
+        record['noticedAt'] = time.time()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as handle:
+        json.dump(record, handle)
+
+
+def clear_failures():
+    try:
+        os.remove(STATE_FILE + '.failures')
+    except FileNotFoundError:
+        pass
+
+
+def run():
+    try:
+        main()
+        clear_failures()
+    except Exception as error:  # visible in the journal; the next run retries
+        print(f'uol-ready-monitor failed: {type(error).__name__}: {str(error)[:300]}', file=sys.stderr)
+        try:
+            report_failure(error)
+        except Exception as notice_error:
+            print(f'uol-ready-monitor notice failed: {type(notice_error).__name__}', file=sys.stderr)
+        return 1
+    return 0
+
+
 def save(data):
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
     with open(STATE_FILE + '.tmp', 'w') as handle:
@@ -100,8 +143,4 @@ def save(data):
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except Exception as error:  # visible in the journal; the next run retries
-        print(f'uol-ready-monitor failed: {type(error).__name__}: {str(error)[:300]}', file=sys.stderr)
-        sys.exit(1)
+    sys.exit(run())

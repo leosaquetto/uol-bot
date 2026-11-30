@@ -90,7 +90,7 @@ agenda coleta. Estado de produção exige verificação própria.
   transporte aposenta uma vez a fila antiga (`transport_retired`) e os episódios
   abertos, sem rajada de avisos velhos. `POST /ops-notify-test` (admin) manda um
   aviso de teste sem tocar na fila. O tópico público antigo
-  `ntfy.sh/macXntfy-8130` estourava tempo a partir do Cloudflare e não chega ao
+  `ntfy.sh (tópico antigo, desativado)` estourava tempo a partir do Cloudflare e não chega ao
   saquettoOS. Sem fallback Telegram/Discord. Abertura e
   recuperação têm eventos duráveis separados; situação inalterada fica silenciosa.
   Até 20 tentativas em 24 horas, cinco reservadas para críticos/recuperações,

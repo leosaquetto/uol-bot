@@ -2,8 +2,22 @@ import { matchRules } from './config.js';
 import { postFromPush } from './push.js';
 import { formatPost, fetchPost } from './x-post.js';
 
-export function createProcessor({ store, getConfig, getContext, readPost = fetchPost, decodeEvent = value => value }) {
+// Falhas de leitura costumam ser passageiras: tenta de novo na hora, sem publicar post atrasado.
+const TRANSIENT = new Set(['download_failed','x_rate_limited','post_article_missing','post_record_missing','post_text_incomplete']);
+const RETRY_DELAYS_MS = [3000, 12000];
+
+export function createProcessor({ store, getConfig, getContext, readPost = fetchPost, decodeEvent = value => value,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
   let busy = false;
+  const readWithRetry = async (url, options) => {
+    for (let attempt = 0; ; attempt++) {
+      try { return await readPost(url, options); }
+      catch (error) {
+        if (!TRANSIENT.has(error.message) || attempt >= RETRY_DELAYS_MS.length) throw error;
+        await sleep(RETRY_DELAYS_MS[attempt]);
+      }
+    }
+  };
   return async () => {
     if (busy) return;
     if (getConfig().operation.paused && !getConfig().operation.dryRun) return;
@@ -21,11 +35,12 @@ export function createProcessor({ store, getConfig, getContext, readPost = fetch
             unsupported ? 'unsupported_notification_type' : 'push_decode_failed');
           continue;
         }
-        const post = postFromPush(push);
+        let post;
+        try { post = postFromPush(push); } catch { post = null; }
         if (!post) { store.updateEvent(event.id,'pending_review','post_identity_missing'); continue; }
         if (!config.sources.includes(post.author)) { store.updateEvent(event.id,'ignored','unconfigured_author'); continue; }
         try {
-          const full = await readPost(post.url,{context:getContext?.()});
+          const full = await readWithRetry(post.url,{context:getContext?.()});
           const activated = store.getSetting('activated_at');
           if (!config.operation.dryRun && (!activated || Date.parse(full.publishedAt) < Date.parse(activated))) {
             store.updateEvent(event.id,'ignored','before_activation'); continue;

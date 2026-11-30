@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import subprocess
@@ -16,8 +17,9 @@ import uuid
 
 from trial import atomic_json
 
-NTFY_URL = 'https://ntfy.sh/macXntfy-8130'
-SERVICES = ('uol-instagram-monitor', 'uol-instagram-push')
+SERVICES = ('uol-instagram-monitor', 'uol-instagram-push', 'beeper-preview-gateway', 'saquetto-drops')
+# An open problem is repeated once a day: a single missed notice must not silence it forever.
+REMINDER_SECONDS = 86400
 MAX_ATTEMPTS = 20
 RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
@@ -115,14 +117,32 @@ def push_summary(directory):
         return {'status': 'unavailable'}
 
 
-def publish(payload):
+def valid_destination(value):
+    """Private ntfy destination (the saquettoOS bridge). Never kept in the repository."""
+    value = value if isinstance(value, dict) else {}
+    server, topic, token = (value.get(key, '') for key in ('server', 'topic', 'token'))
+    if (not all(isinstance(item, str) for item in (server, topic, token)) or not server.startswith('https://')
+            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', topic) or any(char in token for char in '\r\n')):
+        raise ValueError('notification_destination_not_allowed')
+    return {'server': server.rstrip('/') + '/', 'topic': topic, 'token': token}
+
+
+def publish(payload, destination):
     """No redirects, attachments, cookies, or credentials in messages."""
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
-    request = urllib.request.Request(NTFY_URL, data=payload['message'].encode('utf-8'), method='POST',
-        headers={'Title': 'UOL - supervisao', 'Priority': '4' if payload['critical'] else '3',
-                 'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 'UOLOperations/1.0'})
+    body = ''.join(char for char in payload['message'] if char == '\n' or char.isprintable())[:3000]
+    envelope = {'id': 'uol-supervisor-' + payload['id'], 'source': 'saquettoos', 'title': 'UOL - supervisao',
+                'body': body, 'route': 'saquettoOS://home'}
+    message = {'topic': destination['topic'], 'title': 'UOL - supervisao',
+               'priority': 4 if payload['critical'] else 3,
+               'message': json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))}
+    headers = {'Content-Type': 'application/json', 'User-Agent': 'UOLOperations/1.0'}
+    if destination['token']:
+        headers['Authorization'] = 'Bearer ' + destination['token']
+    request = urllib.request.Request(destination['server'], method='POST', headers=headers,
+                                     data=json.dumps(message, ensure_ascii=False).encode('utf-8'))
     try:
         with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
             body = response.read(8193)
@@ -150,11 +170,10 @@ def publish(payload):
 
 
 class Supervisor:
-    def __init__(self, directory, config, clock=time.time, sender=publish):
+    def __init__(self, directory, config, clock=time.time, sender=None):
         self.directory, self.config = Path(directory), config
-        self.clock, self.sender = clock, sender
-        if config.get('ntfyUrl') != NTFY_URL:
-            raise ValueError('notification_destination_not_allowed')
+        destination = valid_destination(config.get('ntfy'))
+        self.clock, self.sender = clock, sender or (lambda payload: publish(payload, destination))
         expiries = config.get('credentialExpiries', [])
         if not isinstance(expiries, list) or len(expiries) > 20:
             raise ValueError('credential_metadata_invalid')
@@ -465,13 +484,18 @@ class Supervisor:
             if not old.get('active'):
                 changes.append(('ALERTA: ' + issue['message'], issue['critical']))
                 old = previous[key] = {**issue, 'active': True, 'openedAt': iso(now),
-                                       'criticalQueued': bool(issue['critical'])}
+                                       'lastNoticeAt': iso(now), 'criticalQueued': bool(issue['critical'])}
             else:
                 # Legacy active incidents already produced their initial alert.
                 old.setdefault('criticalQueued', bool(old.get('critical')))
+                noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
                 if issue['critical'] and not old['criticalQueued']:
                     changes.append(('ALERTA: ' + issue['message'], True))
-                    old['criticalQueued'] = True
+                    old.update(criticalQueued=True, lastNoticeAt=iso(now))
+                elif noticed is not None and now - noticed >= REMINDER_SECONDS:
+                    changes.append(('AINDA ABERTO desde ' + str(old.get('openedAt', ''))[:10] + ': ' + issue['message'],
+                                    issue['critical']))
+                    old['lastNoticeAt'] = iso(now)
                 old.update(issue)
             old['lastFailureAt'] = iso(now)
             old.pop('recovery', None)
@@ -540,6 +564,7 @@ def main():
     if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid()):
         raise ValueError('private_directory_required')
     config = private_json(args.config_file, 16384)
+    config['ntfy'] = private_json(config.get('ntfyConfigFile') or directory / 'ntfy.json', 4096)
     with open(directory / 'supervisor.lock', 'a') as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = Supervisor(directory, config).run_once(deliver=not args.observe_only)

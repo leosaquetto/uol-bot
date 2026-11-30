@@ -63,6 +63,13 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - O mesmo vale para o **comentário** da oferta (`closeUnknownComment`): oferta comum com comentário incerto fecha sozinha. Fechar o comentário à mão (`/resolve-delivery` com `target:"comment","outcome":"closed"`) também reconhece o incidente `delivery-queue:<id>:comment`; antes não reconhecia e o `/readyz` ficou em 503 por 20 h (20/11), porque a recuperação espera um recibo de comentário que um comentário fechado nunca tem.
 - Ingresso continua em `delivery_unknown` e vai ao dono. Para fechar à mão: `POST /resolve-delivery {"id","target":"main","outcome":"closed","evidenceReference":"operator:<motivo>","expectedGeneration","expectedAttempt","expectedUnknownAt"}` (valores em `/decisions`, na `deliveryTimeline`).
 
+## Nunca desistir de vez (regra do dono, 30/11/2026)
+
+- Limite de tentativas só muda o ritmo. O WhatsApp do Drops tenta de novo a cada 5 min para sempre e refaz conexão muda; só sessão encerrada ou substituída espera o dono.
+- Cada passo do envio tem prazo; depois do despacho, estouro vira `unknown` e não é reenviado.
+- Avisos saem pelo ntfy próprio; incidente aberto é relembrado diariamente; o monitor do Worker avisa quando ele mesmo falha 3 vezes.
+- Mudou `services/` ou `ops/`? Merge não instala: copie o arquivo para o servidor com backup e confira o hash.
+
 ## Agrupamento de datas
 
 - Datas do mesmo evento viram uma mensagem: mesmo título sem a data e mesma arte. A arte é o último identificador do nome da imagem; o Clube acrescenta um prefixo a cada cópia (até 30/11/2026 a chave usava a URL inteira e nada agrupava).
