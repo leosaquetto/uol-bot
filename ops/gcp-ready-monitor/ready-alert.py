@@ -21,6 +21,10 @@ SOFT_GRACE = {
     'version_mismatch': int(os.environ.get('VERSION_GRACE_SECONDS', str(15 * 60))),
 }
 SOFT_REASONS = set(SOFT_GRACE)
+# While a release propagates, readyz still answers from the previous version, so its pending items travel with
+# version_mismatch (30/11 01:35 BRT: a false "UOL: outage"). Anything about the Worker itself still alerts at once.
+OLD_VERSION_REASONS = {'critical_incidents', 'dead_letters', 'unknown_deliveries', 'blocked_configuration',
+                       'maintenance_dead_letters', 'maintenance_deferred', 'version_mismatch'}
 
 
 def notify(identifier, title, body):
@@ -55,19 +59,22 @@ def main():
             previous = json.load(handle)
     except (FileNotFoundError, ValueError):
         previous = None
-    soft = state != 'healthy' and bool(reasons) and set(reasons) <= SOFT_REASONS
+    releasing = 'version_mismatch' in reasons and set(reasons) <= OLD_VERSION_REASONS
+    soft = state != 'healthy' and bool(reasons) and (releasing or set(reasons) <= SOFT_REASONS)
+    # One clock for the whole release: pending items changing meanwhile must not restart it.
+    soft_key = 'version_mismatch' if releasing else signature
     if (previous or {}).get('signature') == signature:
         if (previous or {}).get('softSince'):
             save({'state': previous.get('state'), 'signature': signature})
         return
     if soft:
         now = time.time()
-        since = previous.get('softSince') if (previous or {}).get('softSignature') == signature else None
+        since = previous.get('softSince') if (previous or {}).get('softSignature') == soft_key else None
         since = since or now
-        grace = min(SOFT_GRACE[reason] for reason in reasons)
+        grace = SOFT_GRACE['version_mismatch'] if releasing else min(SOFT_GRACE[reason] for reason in reasons)
         if now - since < grace:
             save({**{k: v for k, v in (previous or {}).items() if k in ('state', 'signature')},
-                  'softSignature': signature, 'softSince': since})
+                  'softSignature': soft_key, 'softSince': since})
             return
         cause = ('versão nova sem propagar' if 'version_mismatch' in reasons
                  else 'proteção de cota que não liberou')
