@@ -66,7 +66,8 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 ## Agrupamento de datas
 
 - Datas do mesmo evento viram uma mensagem: mesmo título sem a data e mesma arte. A arte é o último identificador do nome da imagem; o Clube acrescenta um prefixo a cada cópia (até 30/11/2026 a chave usava a URL inteira e nada agrupava).
-- Teatro espera 90 s pelas outras datas. Show só agrupa com título datado e com o que chegou na mesma busca, sem atraso. Datas que chegam bem depois saem à parte.
+- **Show sai o mais rápido possível (regra do dono, 30/11), inclusive Nubank Parque, Tokio Marine e Morumbis:** nunca espera. A data que está na vez leva junto as que já estão na fila.
+- Teatro espera 90 s pelas outras datas. Show só agrupa com título datado e com o que chegou na mesma busca. Datas que chegam bem depois saem à parte.
 - Cada data esgota sozinha: o post é reeditado no canal principal, no Canal 2 e no Discord, e só fica `[ESGOTADO]` quando todas esgotam. O WhatsApp não é editado.
 - Os líderes dos últimos 7 dias ficam em `metadata.grouped_leaders`.
 

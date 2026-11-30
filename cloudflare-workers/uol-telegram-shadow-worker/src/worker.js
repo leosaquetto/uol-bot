@@ -4512,15 +4512,16 @@ export class UolTelegramShadow extends DurableObject {
       String(left.first_seen_at).localeCompare(String(right.first_seen_at)) ||
       String(left.id).localeCompare(String(right.id))
     ));
-    // A mais antiga lidera; as demais aguardam que ela as absorva.
-    if (ordered[0].id !== current.id) return null;
+    // No teatro a mais antiga lidera e as demais aguardam. Show nunca espera: quem chega à vez
+    // lidera e leva as outras junto, porque o link precisa sair o quanto antes.
+    if (isTheaterLink(current.link) && ordered[0].id !== current.id) return null;
     const group = buildGroupedOffers(ordered);
     const nowIso = now.toISOString();
     this.sqlExec(
       "UPDATE offers SET group_items_json = ? WHERE id = ? AND group_items_json = ''",
       JSON.stringify(group), current.id,
     );
-    for (const follower of ordered.slice(1)) {
+    for (const follower of ordered.filter((row) => row.id !== current.id)) {
       this.sqlExec(
         `UPDATE offers SET group_items_json = ?, main_sent_at = ?,
            canal2_sent_at = CASE WHEN would_send_canal2 = 1 THEN ? ELSE canal2_sent_at END,

@@ -146,5 +146,47 @@ describe("agrupamento de ofertas de teatro", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  // Regra do dono (30/11): o link de show sai o mais rápido possível, também nas casas exclusivas.
+  it("show nunca espera: a data que está pronta sai na hora e leva a que ainda aguardava", async () => {
+    const bodies = [];
+    vi.stubGlobal("fetch", async (url, init = {}) => {
+      bodies.push(String(init.body instanceof FormData ? [...init.body.values()].join("\n") : init.body || ""));
+      return Response.json({ ok: true, result: { message_id: 800 + bodies.length } });
+    });
+    try {
+      await runInDurableObject(env.UOL_TELEGRAM_SHADOW.getByName("show-never-waits"), async (instance, state) => {
+        configure(instance);
+        const now = new Date();
+        const at = new Date(now.getTime() - 2_000).toISOString();
+        insert(instance, state, "m1", `${base}/qb1-2-ingressos-12-12-morumbis-sp`, "2 INGRESSOS: 12/12 Morumbis SP", at);
+        insert(instance, state, "m2", `${base}/qb2-2-ingressos-13-12-morumbis-sp`, "2 INGRESSOS: 13/12 Morumbis SP", now.toISOString());
+        state.storage.sql.exec("UPDATE offers SET main_delivery_next_attempt_at = ? WHERE id = 'm1'", new Date(now.getTime() + 40_000).toISOString());
+        await instance.processDeliveryQueue(now, { targetNames: ["main"], waitForMainImage: false });
+        expect(bodies.length).toBe(1);
+        expect(bodies[0]).toMatch(/12\/12 ➜ https/);
+        expect(bodies[0]).toMatch(/13\/12 ➜ https/);
+        expect(state.storage.sql.exec("SELECT main_message_id FROM offers WHERE id = 'm2'").one().main_message_id).toBeGreaterThan(0);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("show sozinho sai na primeira passada", async () => {
+    let posts = 0;
+    vi.stubGlobal("fetch", async () => { posts += 1; return Response.json({ ok: true, result: { message_id: 5 } }); });
+    try {
+      await runInDurableObject(env.UOL_TELEGRAM_SHADOW.getByName("show-alone"), async (instance, state) => {
+        configure(instance);
+        const now = new Date();
+        insert(instance, state, "n1", `${base}/qc1-2-ingressos-12-12-nubank-parque-sp`, "2 INGRESSOS: 12/12 Nubank Parque SP", now.toISOString());
+        await instance.processDeliveryQueue(now, { targetNames: ["main"], waitForMainImage: false });
+        expect(posts).toBe(1);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
