@@ -31,6 +31,10 @@ RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
 RECOVERY_SECONDS = 300
 RECOVERY_MAX_GAP = 600
+# Push connection alert: continuous bad samples required before it is raised.
+PUSH_DOWN_SECONDS = 600
+# Samples further apart than this are not a continuous run (supervisor was not running).
+PUSH_SAMPLE_GAP_SECONDS = 900
 PUSH_REJECTION_KEYS = frozenset({
     'frames_rejected_' + reason for reason in
     ('type', 'size', 'json', 'shape', 'hello', 'ready', 'channel', 'version', 'data')
@@ -224,6 +228,20 @@ class Supervisor:
                 'push': push_summary(self.directory),
                 'disk': os.statvfs(self.directory)}
 
+    def push_down_since(self, bad, now):
+        """Start of the current run of bad push samples; a good sample or a gap restarts it."""
+        if not bad:
+            self.state.pop('pushDownSince', None)
+            self.state.pop('pushDownLastSeen', None)
+            return None
+        since = instant(self.state.get('pushDownSince'))
+        last = instant(self.state.get('pushDownLastSeen'))
+        if since is None or last is None or not 0 <= now - last <= PUSH_SAMPLE_GAP_SECONDS:
+            since = now
+        self.state['pushDownSince'] = iso(since)
+        self.state['pushDownLastSeen'] = iso(now)
+        return since
+
     def evaluate(self, sources, now):
         issues = {}
         def add(key, message, critical=False):
@@ -241,8 +259,12 @@ class Supervisor:
             add('monitor_loop', 'Monitor: indicador de vida ausente ou antigo por mais de cinco minutos.', True)
         push = sources.get('push', {})
         observed = push.get('observedEpoch')
-        if now - started >= 600 and (push.get('status') != 'connected' or observed is None
-                                     or observed > now + 60 or now - observed > 600):
+        push_bad = (push.get('status') != 'connected' or observed is None
+                    or observed > now + 60 or now - observed > 600)
+        # A single sample during a normal reconnect is not an outage: alert only
+        # after ten continuous minutes of bad samples, as the message says.
+        down_since = self.push_down_since(push_bad, now)
+        if now - started >= 600 and down_since is not None and now - down_since >= PUSH_DOWN_SECONDS:
             add('push_connection', 'Instagram push: conexão sem confirmação recente há dez minutos.')
         if push.get('status') in ('registration_requires_review', 'push_storage_unavailable',
                 'push_pending_limit', 'push_payload_limit', 'push_identity_limit'):
