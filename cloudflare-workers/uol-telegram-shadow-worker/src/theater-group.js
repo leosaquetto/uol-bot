@@ -53,10 +53,11 @@ export function theaterTitleWithoutDate(title) {
 }
 
 function normalizedImage(row) {
-  const value = String(
-    row?.image_url || row?.card_image_url || row?.partner_image_url || "",
-  ).trim().toLowerCase();
-  return value.split(/[?#]/)[0];
+  // A imagem do parceiro é o logotipo genérico das campanhas: não identifica o evento.
+  const url = String(row?.image_url || row?.card_image_url || "").trim().toLowerCase().split(/[?#]/)[0];
+  // O Clube prefixa um identificador a cada cópia da arte (uma por data). O último pedaço identifica a arte.
+  const art = url.split("/").at(-1).replace(/\.[a-z0-9]+$/, "").split("_").at(-1);
+  return /^[a-f0-9]{32}$/.test(art) ? art : url;
 }
 
 function slugWithoutDate(link) {
@@ -70,7 +71,8 @@ function slugWithoutDate(link) {
 // imagens diferentes (ex.: duas atrações no mesmo local) ficam separados.
 // Sem imagem, o slug sem data e sem código decide.
 export function theaterGroupKey(row) {
-  const title = theaterTitleWithoutDate(row?.title || row?.preview_title).toLowerCase();
+  const title = theaterTitleWithoutDate(row?.title || row?.preview_title).toLowerCase()
+    .replace(/[:\-–]+/g, " ").replace(/\s+/g, " ").trim();
   if (!title) return "";
   const image = normalizedImage(row);
   return image ? `${title}|img:${image}` : `${title}|slug:${slugWithoutDate(row?.link)}`;
@@ -107,4 +109,22 @@ export function buildGroupedOffers(rows) {
 
 export function groupedItemLine(item) {
   return [item.label, item.link].filter(Boolean).join(" ➜ ");
+}
+
+// Teatro agrupa pela peça; os demais eventos só quando o título traz a data (mesmo show em dias diferentes).
+export function isGroupableOffer(row) {
+  const link = String(row?.link || "").toLowerCase();
+  return link.includes("/campanhasdeingresso/") &&
+    (isTheaterLink(link) || Boolean(theaterDateLabel(row?.title || row?.preview_title)));
+}
+
+// O post agrupado só está esgotado quando todas as datas estão.
+export function groupSoldOutAt(grouped) {
+  const items = grouped?.items || [];
+  return items.length && items.every((item) => item.soldOutAt)
+    ? items.map((item) => item.soldOutAt).sort().at(-1) : "";
+}
+
+export function groupSignature(items) {
+  return items.map((item) => (item.soldOutAt ? "x" : "o")).join("");
 }

@@ -44,7 +44,7 @@ describe("agrupamento de ofertas de teatro", () => {
         insert(instance, state, "d15", `${base}/pWT-2-ingressos-15-11-comedia-o-tigre-rj-teatro-vanucci-rj`, "2 INGRESSOS: 15/11 Comédia O Tigre - RJ", new Date(t0.getTime() + 5_000).toISOString());
         insert(instance, state, "show", `${base}/pWJ-2-ingressos-14-11-tokio-marine-hall-sp`, "2 INGRESSOS: 14/11 Tokio Marine Hall SP", new Date(t0.getTime() + 1_000).toISOString(), "https://img.uol/show.jpg");
 
-        // Dentro da retenção: só o show (sem teatro no slug) sai.
+        // Dentro da retenção: só o show (sem teatro no slug) sai, sem esperar.
         await instance.processDeliveryQueue(new Date(t0.getTime() + 30_000), { targetNames: ["main"], waitForMainImage: false });
         const held = state.storage.sql.exec("SELECT id, main_sent_at FROM offers ORDER BY id").toArray();
         expect(held.find(row => row.id === "show").main_sent_at).not.toBe("");
@@ -70,4 +70,81 @@ describe("agrupamento de ofertas de teatro", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  // 25/11/2026: as datas do Teatro Claro saíram uma a uma porque cada data traz outro nome de imagem.
+  it("agrupa datas do mesmo show sem atraso e risca só a data que esgota", async () => {
+    const art = "0122ac3fa7163a24bf276d5a6f853cd0";
+    const calls = [];
+    vi.stubGlobal("fetch", async (url, init = {}) => {
+      const body = init.body instanceof FormData ? Object.fromEntries(init.body.entries()) : JSON.parse(init.body || "{}");
+      calls.push({ method: String(url).split("/").at(-1).split("?")[0], body });
+      return Response.json({ ok: true, result: { message_id: 900, photo: [{ file_id: "f" }] } });
+    });
+    try {
+      await runInDurableObject(env.UOL_TELEGRAM_SHADOW.getByName("group-sold-out"), async (instance, state) => {
+        configure(instance);
+        const at = new Date(Date.now() - 60_000).toISOString();
+        for (const [id, day, prefix] of [["s26", 26, "6b0728ec39d07_"], ["s27", 27, "6b072fc484439_6b0728ec39d07_"], ["s28", 28, ""]]) {
+          insert(instance, state, id, `${base}/qa${day}-2-ingressos-${day}-11-allianz-sp`, `2 INGRESSOS: ${day}/11 Allianz SP`, at,
+            `https://cdn.uol/beneficios/${prefix}${art}.png`);
+        }
+        insert(instance, state, "sem-data", `${base}/qaz-20-off-ingressos`, "20% OFF em ingressos", at, `https://cdn.uol/beneficios/${art}.png`);
+        await instance.processDeliveryQueue(new Date(), { targetNames: ["main"], waitForMainImage: false });
+        const leader = () => state.storage.sql.exec("SELECT * FROM offers WHERE id = 's26'").one();
+        expect(JSON.parse(leader().group_items_json).items.map(item => item.label)).toEqual(["26/11", "27/11", "28/11"]);
+        expect(leader().main_message_id).toBe(900);
+        expect(instance.groupLeaders().map(entry => entry.id)).toEqual(["s26"]);
+        const text = call => String(call.body.caption || call.body.text || "");
+        const edits = () => calls.filter(call => call.method.startsWith("editMessage"));
+        const sell = id => state.storage.sql.exec("UPDATE offers SET status = 'sold_out', sold_out_at = ? WHERE id = ?", new Date().toISOString(), id);
+
+        expect(await instance.publishGroupedAvailability()).toBe(0);
+        sell("s27");
+        expect(await instance.publishGroupedAvailability()).toBe(1);
+        expect(text(edits().at(-1))).toMatch(/❌ <s>27\/11 ➜ [^<]+<\/s> Esgotado/);
+        expect(text(edits().at(-1))).toMatch(/🔗 26\/11 ➜/);
+        expect(text(edits().at(-1))).toContain("comentários");
+        expect(text(edits().at(-1))).not.toContain("[ESGOTADO]");
+        expect(await instance.publishGroupedAvailability()).toBe(0);
+
+        // A própria líder esgota: o post continua aberto enquanto houver data.
+        sell("s26");
+        await instance.publishGroupedAvailability();
+        expect(text(edits().at(-1))).toMatch(/🔗 28\/11 ➜/);
+        expect(text(edits().at(-1))).not.toContain("[ESGOTADO]");
+        sell("s28");
+        await instance.publishGroupedAvailability();
+        expect(text(edits().at(-1))).toContain("[ESGOTADO]");
+
+        // Uma data volta: o post reabre.
+        state.storage.sql.exec("UPDATE offers SET status = 'delivered', sold_out_at = '' WHERE id = 's27'");
+        await instance.publishGroupedAvailability();
+        expect(text(edits().at(-1))).not.toContain("[ESGOTADO]");
+        expect(text(edits().at(-1))).toMatch(/🔗 27\/11 ➜/);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falha repetida na reedição desiste depois de cinco vezes, sem travar", async () => {
+    vi.stubGlobal("fetch", async () => Response.json({ ok: false, description: "Bad Request: other" }, { status: 400 }));
+    try {
+      await runInDurableObject(env.UOL_TELEGRAM_SHADOW.getByName("group-edit-fail"), async (instance, state) => {
+        configure(instance);
+        const at = new Date().toISOString();
+        insert(instance, state, "a", `${base}/qa1-a`, "2 INGRESSOS: 26/11 X", at);
+        insert(instance, state, "b", `${base}/qa2-b`, "2 INGRESSOS: 27/11 X", at);
+        state.storage.sql.exec("UPDATE offers SET main_message_id = 5, group_items_json = ? WHERE id = 'a'",
+          JSON.stringify({ title: "X", items: [{ id: "a", link: "l1", label: "26/11" }, { id: "b", link: "l2", label: "27/11" }] }));
+        instance.trackGroupLeader("a", at);
+        state.storage.sql.exec("UPDATE offers SET status = 'sold_out', sold_out_at = ? WHERE id = 'b'", at);
+        for (let round = 0; round < 5; round += 1) expect(await instance.publishGroupedAvailability()).toBe(1);
+        expect(await instance.publishGroupedAvailability()).toBe(0);
+      });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
+

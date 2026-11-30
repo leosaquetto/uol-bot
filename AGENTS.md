@@ -63,6 +63,13 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - O mesmo vale para o **comentário** da oferta (`closeUnknownComment`): oferta comum com comentário incerto fecha sozinha. Fechar o comentário à mão (`/resolve-delivery` com `target:"comment","outcome":"closed"`) também reconhece o incidente `delivery-queue:<id>:comment`; antes não reconhecia e o `/readyz` ficou em 503 por 20 h (20/11), porque a recuperação espera um recibo de comentário que um comentário fechado nunca tem.
 - Ingresso continua em `delivery_unknown` e vai ao dono. Para fechar à mão: `POST /resolve-delivery {"id","target":"main","outcome":"closed","evidenceReference":"operator:<motivo>","expectedGeneration","expectedAttempt","expectedUnknownAt"}` (valores em `/decisions`, na `deliveryTimeline`).
 
+## Agrupamento de datas
+
+- Datas do mesmo evento viram uma mensagem: mesmo título sem a data e mesma arte. A arte é o último identificador do nome da imagem; o Clube acrescenta um prefixo a cada cópia (até 30/11/2026 a chave usava a URL inteira e nada agrupava).
+- Teatro espera 90 s pelas outras datas. Show só agrupa com título datado e com o que chegou na mesma busca, sem atraso. Datas que chegam bem depois saem à parte.
+- Cada data esgota sozinha: o post é reeditado no canal principal, no Canal 2 e no Discord, e só fica `[ESGOTADO]` quando todas esgotam. O WhatsApp não é editado.
+- Os líderes dos últimos 7 dias ficam em `metadata.grouped_leaders`.
+
 ## Nada para o resto (decisão do dono, 30/11/2026)
 
 "Incerta ou esgotada não tem que parar: dispensa e segue com os outros." Um WhatsApp incerto deixou o `/readyz` em 503 de 25 a 30/11, e o monitor só avisa quando o estado muda, então falhas novas ficavam escondidas.
