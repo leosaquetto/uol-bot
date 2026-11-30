@@ -80,6 +80,29 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 1)
         self.assertTrue(self.sent[0]['critical'])
 
+    def test_push_connection_needs_ten_continuous_minutes(self):
+        # A single reconnect sample must not alert; ten continuous minutes must.
+        self.now += 700
+        self.supervisor.run_once(self.healthy())
+        def sample(status):
+            src = self.healthy()
+            src['push'].update(status=status, observedEpoch=self.now)
+            return self.supervisor.evaluate(src, self.now)
+        self.assertNotIn('push_connection', sample('disconnected'))
+        self.now += 300
+        self.assertNotIn('push_connection', sample('connecting'))
+        self.now += 300
+        self.assertNotIn('push_connection', sample('connected'))  # a good sample restarts the run
+        self.now += 60
+        self.assertNotIn('push_connection', sample('disconnected'))
+        self.now += 540
+        self.assertNotIn('push_connection', sample('disconnected'))
+        self.now += 60
+        self.assertIn('push_connection', sample('disconnected'))
+        # A gap longer than the supervisor cadence (not running) restarts the run.
+        self.now += 1800
+        self.assertNotIn('push_connection', sample('connecting'))
+
     def test_push_rejection_survives_restart_and_silence_is_not_recovery(self):
         bad = self.healthy()
         bad['push'].update(diagnosticsStatus='available', diagnostics={
@@ -257,7 +280,11 @@ class SupervisorTests(unittest.TestCase):
         sources['push']['observedEpoch'] = self.now + 3600
         sources['usage']['lastSample']['observedAt'] = iso(self.now + 3600)
         issues = self.supervisor.evaluate(sources, self.now)
-        self.assertTrue({'monitor_loop', 'push_connection', 'metrics_stale'} <= issues.keys())
+        self.assertTrue({'monitor_loop', 'metrics_stale'} <= issues.keys())
+        # The push alert needs ten continuous minutes of the same bad sample.
+        self.assertNotIn('push_connection', issues)
+        self.now += 600
+        self.assertIn('push_connection', self.supervisor.evaluate(sources, self.now))
 
     def test_budget_capacity_and_unknown_storage(self):
         bad = self.healthy()
