@@ -171,5 +171,20 @@ describe("uma falha não para o resto", () => {
       expect(offer(state, "pronta").main_sent_at).not.toBe("");
     });
   });
+
+  it("aviso que não entra na fila não aborta o lote", async () => {
+    vi.stubGlobal("fetch", async () => new Response("blocked", { status: 403 }));
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("prova-aviso-cheio");
+    await runInDurableObject(stub, async (instance, state) => {
+      configure(instance);
+      insert(state, { ...poison, detail_attempts: 9 });
+      insert(state, healthy);
+      breakOneOffer(instance);
+      instance.enqueueOperationalAlert = () => { throw new Error("operations_outbox_capacity"); };
+      await instance.processPending(new Map(), new Date());
+      expect(offer(state, "veneno").status).toBe("discarded");
+      expect(offer(state, "saudavel").status).not.toBe("pending_enrichment");
+    });
+  });
 });
 

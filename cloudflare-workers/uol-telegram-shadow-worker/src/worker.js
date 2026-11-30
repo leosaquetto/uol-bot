@@ -3528,6 +3528,12 @@ export class UolTelegramShadow extends DurableObject {
     return at - previous.since >= 5 * 60_000;
   }
 
+  // Fila de avisos cheia não pode parar o lote nem a passada de saúde.
+  noticeDismissal(signal, now) {
+    try { this.enqueueOperationalAlert(signal, false, now); }
+    catch (error) { logEvent("error", "uol_dismissal_notice_failed", { key: signal.key, error: sanitizeError(error) }); }
+  }
+
   // Entrega esgotada ou incerta que ninguém resolveu no prazo: sai da fila sem reenviar e fica no histórico.
   dismissStuckBeeperDeliveries(now = new Date()) {
     const maxAttempts = envNumber(this.env, "DELIVERY_MAX_ATTEMPTS", 10, 1, 50);
@@ -3556,9 +3562,9 @@ export class UolTelegramShadow extends DurableObject {
         offerId: row.offer_id, target: "beeper", operation: "delivery", state: "closed_unverified",
         attempt: Number(row.attempts || 0), generation: Number(row.delivery_generation || 1),
         occurredAt: now.toISOString(), error: String(row.last_error || "") });
-      this.enqueueOperationalAlert({ key: `whatsapp-dismissed:${row.offer_id}`, severity: "warning",
+      this.noticeDismissal({ key: `whatsapp-dismissed:${row.offer_id}`, severity: "warning",
         summary: "WhatsApp sem confirmação foi dispensado, sem reenvio. Confira no grupo",
-        details: String(row.title || row.offer_id).slice(0, 180) }, false, now);
+        details: String(row.title || row.offer_id).slice(0, 180) }, now);
     }
     if (rows.length) {
       const diagnostics = this.beeperQueueDiagnostics(maxAttempts, now);
@@ -4354,8 +4360,8 @@ export class UolTelegramShadow extends DurableObject {
     );
     logEvent("error", "uol_offer_processing_failed", { offerId: id, attempt: attempts, dismissed: Boolean(dismissed), error: message });
     if (dismissed) {
-      this.enqueueOperationalAlert({ key: `offer-dismissed:${id}`, severity: "warning",
-        summary: "Uma oferta foi dispensada por erro no processamento", details: `${id}: ${message}`.slice(0, 240) }, false, now);
+      this.noticeDismissal({ key: `offer-dismissed:${id}`, severity: "warning",
+        summary: "Uma oferta foi dispensada por erro no processamento", details: `${id}: ${message}`.slice(0, 240) }, now);
     }
   }
 
