@@ -116,10 +116,11 @@ def push_summary(directory):
                         diagnostics[key] = {'count': count, 'lastEpoch': last_at / 1000}
             signals = {}
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='signals'").fetchone():
+                # The phone relay stores JSON with its origin; the server receiver stores a fixed evidence name.
                 phone = db.execute("SELECT max(received_at) FROM signals WHERE profile='clubeuol' "
-                                   "AND evidence='external_notification'").fetchone()[0]
+                                   "AND evidence LIKE '%external_notification%'").fetchone()[0]
                 native = db.execute("SELECT count(*) FROM signals WHERE profile='clubeuol' "
-                                    "AND evidence!='external_notification'").fetchone()[0]
+                                    "AND evidence IN ('story_uri','structured_story_owner')").fetchone()[0]
                 signals = {'lastPhoneEpoch': phone / 1000 if phone else None, 'serverStories': native}
         return {'status': receiver[0] if receiver else 'starting', 'signals': signals,
                 'observedEpoch': receiver[1] / 1000 if receiver else None,
@@ -559,9 +560,10 @@ class Supervisor:
                 old.update(active=False, recoveredAt=iso(now))
         # First proof that the server receiver delivers a Story on its own.
         served = (sources.get('push', {}).get('signals') or {}).get('serverStories')
-        if type(served) is int and served > self.state.get('serverStoriesSeen', 0):
+        if type(served) is int and served > self.state.get('nativeStoriesSeen', 0):
             changes.append(('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.', True))
-            self.state['serverStoriesSeen'] = served
+            self.state['nativeStoriesSeen'] = served
+        self.state.pop('serverStoriesSeen', None)  # counted phone hints by mistake on 30/11
         # Retain only current incidents and recent recoveries; the notification
         # outbox keeps its independent bounded delivery evidence.
         self.state['incidents'] = {key: value for key, value in previous.items()

@@ -315,6 +315,23 @@ class SupervisorTests(unittest.TestCase):
         self.tick(sources)
         self.assertIn('RECUPERADO: phone_silent', self.sent[-1]['message'])
 
+    def test_phone_only_signals_never_count_as_server_stories(self):
+        path = self.root / 'push.sqlite'
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("CREATE TABLE receiver_state(id INTEGER PRIMARY KEY,status TEXT,observed_at INTEGER);"
+                "CREATE TABLE push_events(state TEXT,packet BLOB);"
+                "CREATE TABLE signals(seq INTEGER PRIMARY KEY,received_at INTEGER,profile TEXT,evidence TEXT);")
+            db.execute("INSERT INTO signals VALUES(1,?,'clubeuol',?)",
+                       (int(self.now * 1000), json.dumps({'origin': 'external_notification', 'source': 'ios_shortcuts'})))
+            db.commit()
+        os.chmod(path, 0o600)
+        self.supervisor.state['serverStoriesSeen'] = 148
+        sources = self.healthy()
+        sources['push']['signals'] = push_summary(self.root)['signals']
+        self.tick(sources)
+        self.assertFalse(self.sent)
+        self.assertNotIn('serverStoriesSeen', self.supervisor.state)
+
     def test_first_server_story_is_announced_once(self):
         sources = self.healthy()
         sources['push']['signals'] = {'lastPhoneEpoch': self.now, 'serverStories': 1}
@@ -353,9 +370,10 @@ class SupervisorTests(unittest.TestCase):
             db.executescript("CREATE TABLE receiver_state(id INTEGER PRIMARY KEY,status TEXT,observed_at INTEGER);"
                 "CREATE TABLE push_events(state TEXT,packet BLOB);"
                 "CREATE TABLE signals(seq INTEGER PRIMARY KEY,received_at INTEGER,profile TEXT,evidence TEXT);"
-                "INSERT INTO signals VALUES(1,5000,'clubeuol','external_notification');"
+                # Exact production formats: the relay writes JSON, the receiver a fixed name.
+                "INSERT INTO signals VALUES(1,5000,'clubeuol','{\"observedAt\":\"2026-10-16T19:47:15Z\",\"origin\":\"external_notification\",\"source\":\"ios_shortcuts\"}');"
                 "INSERT INTO signals VALUES(2,9000,'clubeuol','story_uri');"
-                "INSERT INTO signals VALUES(3,99000,'outro','external_notification');")
+                "INSERT INTO signals VALUES(3,99000,'outro','{\"origin\":\"external_notification\"}');")
             db.commit()
         os.chmod(path, 0o600)
         self.assertEqual(push_summary(self.root)['signals'], {'lastPhoneEpoch': 5.0, 'serverStories': 1})
