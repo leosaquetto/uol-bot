@@ -75,7 +75,7 @@ do Request/fetch no runtime Cloudflare. Caminho inicial sugerido:
    como teste **somente no ntfy particular**, dentro da autorização já concedida.
    Não repetir eventos incertos antigos como teste.
 
-Uma leitura delimitada do cache de `ntfy.sh/macXntfy-8130`, do Mac e do Oracle,
+Uma leitura delimitada do cache de `ntfy.sh (tópico antigo, desativado)`, do Mac e do Oracle,
 retornou HTTP 200 e nenhuma mensagem com Title `UOL bot - aviso tecnico` na janela
 consultada. Isso **não comprova não entrega**, nem confirma o caminho de saída do
 Worker. Não reenviar ou resolver os 20 incertos com base nessa ausência.
@@ -110,7 +110,7 @@ Implemente agrupamento/estabilização restrito ao fluxo técnico, mantendo:
   some apenas porque o incidente virou resolved. Timeout/crash permanece incerto.
 - Retry-After é global ao destino e não é encurtado para uma hora.
 - Alertas técnicos não usam mais Telegram/Discord. Destino único:
-  `https://ntfy.sh/macXntfy-8130`.
+  `https://ntfy.sh (tópico antigo, desativado)`.
 - Diagnóstico autenticado tem contagens, horários, motivo enumerado e HTTP válido,
   sem preencher causas antigas retrospectivamente.
 

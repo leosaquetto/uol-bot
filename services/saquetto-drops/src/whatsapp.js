@@ -5,6 +5,9 @@ const silentLogger = { level: 'silent', trace() {}, debug() {}, info() {}, warn(
 const MAX_RECONNECT_ATTEMPTS = 8;
 const SYNC_TIMEOUT_MS = 120000;
 const STABLE_CONNECTION_MS = 300000;
+// Esgotadas as tentativas rápidas, o remetente continua tentando: ele nunca desiste sozinho.
+const SLOW_RECONNECT_MS = 300000;
+const STUCK_MS = 600000;
 
 function reportPersonalNotificationFailure(logger) {
   const message = JSON.stringify({event:'personal_ntfy_failed'});
@@ -32,20 +35,35 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
   onPersonalMessageAccepted = () => {}, logger = console, socketFactory = makeWASocket }) {
   const auth = sqliteAuth(store);
   let socket, state = 'starting', stopped = false, timer, attempts = 0;
-  let syncTimer, stableTimer, detachSocket = () => {};
+  let syncTimer, stableTimer, stuckTimer, detachSocket = () => {};
   let opened = false, pendingReceived = false;
   const ready = () => opened && pendingReceived && (auth.state.creds.accountSyncCounter || 0) > 0;
   const clearSocketTimers = () => {
     clearTimeout(syncTimer); clearTimeout(stableTimer);
     syncTimer = stableTimer = undefined;
   };
+  const retryLater = delay => {
+    clearTimeout(timer);
+    timer = setTimeout(connect, delay); timer.unref();
+  };
   const connect = () => {
     if (stopped) return;
     clearTimeout(timer); timer = undefined;
-    clearSocketTimers(); detachSocket();
+    clearSocketTimers(); detachSocket(); detachSocket = () => {};
     opened = false;
     pendingReceived = false;
-    const current = socket = socketFactory({
+    // Conexão que não fica pronta nem fecha também é refeita.
+    clearTimeout(stuckTimer);
+    stuckTimer = setTimeout(() => {
+      if (stopped || ['connected','pairing_required'].includes(state) || timer) return;
+      logger.log(JSON.stringify({ event: 'whatsapp_stuck_reconnect', state }));
+      const old = socket; socket = undefined; state = 'disconnected';
+      Promise.resolve().then(() => old?.end(new Error('whatsapp_stuck'))).catch(() => {});
+      connect();
+    }, STUCK_MS);
+    stuckTimer.unref();
+    let current;
+    try { current = socket = socketFactory({
       auth: auth.state, logger: silentLogger, markOnlineOnConnect: false,
       // Keep the limited initial sync enabled: Baileys needs LID mappings and
       // session metadata for a newly paired device. `shouldSyncHistoryMessage`
@@ -57,7 +75,12 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
           return bytes ? proto.Message.decode(bytes) : undefined;
         } catch { return undefined; }
       },
-    });
+    }); } catch {
+      state = 'disconnected';
+      logger.log(JSON.stringify({ event: 'whatsapp_connect_failed' }));
+      retryLater(SLOW_RECONNECT_MS);
+      return;
+    }
     let closed = false, closing = false;
     const active = () => !stopped && !closed && !closing && socket === current;
     const recordReceipt = (messageId,jid,receiptState,level) => {
@@ -107,6 +130,7 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
             if (stopped || closed || socket !== current) return;
             state = 'reconnect_required';
             logger.log(JSON.stringify({ event: 'whatsapp_socket_close_failed' }));
+            retryLater(SLOW_RECONNECT_MS);
           });
         }, SYNC_TIMEOUT_MS);
         syncTimer.unref();
@@ -129,11 +153,15 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
         state = permanent || retryExhausted ? 'reconnect_required' : 'disconnected';
         logger.log(JSON.stringify({ event: 'whatsapp_disconnect', code: Number.isInteger(code) ? code : null,
           permanent, retryExhausted }));
-        if (!permanent && !retryExhausted) {
-          const baseDelay = Math.min(60000, 2000 * 2 ** Math.min(attempts++, 5));
-          const delay = Math.min(60000, Math.round(baseDelay * (0.8 + Math.random() * 0.4)));
+        // Só o que exige ação do dono (sessão encerrada ou substituída) para de tentar.
+        if (permanent) { clearTimeout(stuckTimer); }
+        else {
+          const baseDelay = Math.min(60000, 2000 * 2 ** Math.min(attempts, 5));
+          const delay = retryExhausted ? SLOW_RECONNECT_MS
+            : Math.min(60000, Math.round(baseDelay * (0.8 + Math.random() * 0.4)));
+          if (!retryExhausted) attempts++;
           logger.log(JSON.stringify({ event: 'whatsapp_reconnect_scheduled', attempt: attempts, delayMs: delay }));
-          timer = setTimeout(connect,delay); timer.unref();
+          retryLater(delay);
         }
       }
       if (connection) logger.log(JSON.stringify({ event: 'whatsapp_connection', state }));
@@ -208,7 +236,7 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
       throw new Error('channel_pilot_required');
     },
     async stop() {
-      stopped = true; clearTimeout(timer); clearSocketTimers(); state = 'stopped';
+      stopped = true; clearTimeout(timer); clearTimeout(stuckTimer); clearSocketTimers(); state = 'stopped';
       opened = false; pendingReceived = false; onQr(null);
       try { await socket?.end(new Error('shutdown')); }
       finally { detachSocket(); }

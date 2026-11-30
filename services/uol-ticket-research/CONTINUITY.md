@@ -103,7 +103,7 @@ Configuração privada `supervisor.json` (0600), no diretório de estado 0700:
 
 ```json
 {
-  "ntfyUrl": "https://ntfy.sh/macXntfy-8130",
+  "ntfyConfigFile": "/var/lib/uol-instagram-monitor/ntfy.json",
   "credentialExpiries": [
     {"name": "analytics-read", "expiresAt": "2026-11-09T00:00:00Z"}
   ]
@@ -264,3 +264,7 @@ e `writeTargetMet` podem comprovar a meta de writes mesmo com status global
 `coverage_insufficient` por billing DO desconhecido ou outra margem pendente.
 `storageBytes` só fica conhecido com origem SQL comprovada no snapshot; source
 legacy/ausente fica desconhecido no relatório, sem apagar o registro original.
+
+## Avisos do supervisor (30/11/2026)
+
+O destino é o ntfy próprio (ponte saquettoOS), lido de `ntfyConfigFile` (`{server, topic, token}`, `0600`, do usuário do serviço). Até 30/11 o endereço antigo do ntfy.sh estava fixo no código e os avisos não chegavam ao celular depois da troca de 14/11. Incidente aberto é relembrado uma vez por dia. O supervisor também vigia o gateway e o Drops.

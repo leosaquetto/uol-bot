@@ -5,11 +5,13 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
-from supervisor import NTFY_URL, SERVICES, Supervisor, iso, private_json, push_summary
+from supervisor import SERVICES, Supervisor, iso, private_json, publish, push_summary, valid_destination
 
 
 NOW = dt.datetime(2026, 10, 10, 12, tzinfo=dt.timezone.utc).timestamp()
+DESTINATION = {'server': 'https://ntfy.example', 'topic': 'synthetic-topic', 'token': 'synthetic-token'}
 
 
 class SupervisorTests(unittest.TestCase):
@@ -19,7 +21,7 @@ class SupervisorTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.now = NOW
         self.sent = []
-        self.config = {'ntfyUrl': NTFY_URL, 'credentialExpiries': [
+        self.config = {'ntfy': DESTINATION, 'credentialExpiries': [
             {'name': 'analytics-read', 'expiresAt': '2026-11-09T00:00:00Z'}]}
         self.supervisor = Supervisor(self.root, self.config, clock=lambda: self.now,
             sender=lambda packet: self.sent.append(dict(packet)) or {'outcome': 'accepted'})
@@ -282,13 +284,55 @@ class SupervisorTests(unittest.TestCase):
 
     def test_credential_escalation_has_no_false_recovery(self):
         expiry = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc).timestamp()
-        for remaining, key, notices in [(7 * 86400, '7d', 1), (48 * 3600, '48h', 2), (0, 'expired', 2)]:
+        # The third notice is the daily reminder of a problem that is still open, not a recovery.
+        for remaining, key, notices in [(7 * 86400, '7d', 1), (48 * 3600, '48h', 2), (0, 'expired', 3)]:
             self.now = expiry - remaining
             self.supervisor.state['lastRunAt'] = iso(self.now - 120)
             self.supervisor.run_once(self.healthy())
             self.assertIn('credential:analytics-read:' + key, self.supervisor.state['incidents'])
             self.assertNotIn('RECUPERADO', self.sent[-1]['message'])
             self.assertEqual(len(self.sent), notices)
+
+    def test_open_problem_is_repeated_once_a_day(self):
+        bad = self.healthy()
+        bad['status']['sourceStatus'] = 'auth_required'
+        for hours, expected in [(0, 1), (1, 1), (23, 2), (1, 2), (24, 3)]:
+            self.now += hours * 3600
+            bad['loop']['loopAliveAt'] = iso(self.now)
+            bad['push']['observedEpoch'] = self.now
+            bad['usage']['lastSample'] = {'observedAt': iso(self.now), 'day': iso(self.now)[:10]}
+            bad['usage']['lastPublishedAt'] = iso(self.now)
+            self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+            self.supervisor.run_once(bad)
+            self.assertEqual(len(self.sent), expected, hours)
+        self.assertIn('AINDA ABERTO desde 2026-10-10', self.sent[-1]['message'])
+
+    def test_publish_uses_the_private_bridge_envelope(self):
+        seen = {}
+
+        class Reply:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self, size): return b'{"id":"abc"}'
+
+        def open_request(request, timeout):
+            seen.update(url=request.full_url, headers=dict(request.header_items()), body=json.loads(request.data))
+            return Reply()
+        opener = mock.Mock(open=open_request)
+        with mock.patch('urllib.request.build_opener', return_value=opener):
+            result = publish({'id': '1', 'message': 'linha\nA\x07', 'critical': True}, valid_destination(DESTINATION))
+        self.assertEqual(result, {'outcome': 'accepted'})
+        self.assertEqual(seen['url'], 'https://ntfy.example/')
+        self.assertEqual(seen['headers']['Authorization'], 'Bearer synthetic-token')
+        envelope = json.loads(seen['body']['message'])
+        self.assertEqual((seen['body']['topic'], envelope['source'], envelope['body']), ('synthetic-topic', 'saquettoos', 'linha\nA'))
+        for broken in ({}, {'server': 'https://x', 'topic': 'a/b'}, {'server': 'http://x', 'topic': 't'}):
+            with self.assertRaises(ValueError):
+                valid_destination(broken)
+
+    def test_whatsapp_services_are_watched(self):
+        self.assertIn('beeper-preview-gateway', SERVICES)
+        self.assertIn('saquetto-drops', SERVICES)
 
     def test_notifications_reserve_five_critical_attempts(self):
         self.supervisor.state['publicationAttempts'] = [self.now] * 15
@@ -464,7 +508,7 @@ class SupervisorTests(unittest.TestCase):
 
     def test_private_files_and_destination_are_enforced(self):
         with self.assertRaises(ValueError):
-            Supervisor(self.root, {'ntfyUrl': 'https://example.com'})
+            Supervisor(self.root, {'ntfy': {'server': 'http://example.com', 'topic': 't'}})
         path = self.root / 'private.json'
         path.write_text('{}')
         os.chmod(path, 0o644)

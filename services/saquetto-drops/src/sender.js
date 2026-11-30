@@ -32,9 +32,18 @@ export async function prepareContent(payload, socket, fetchImpl = fetch) {
 
 const messageLogger = { level:'silent',trace(){},debug(){},info(){},warn(){},error(){},child(){return this;} };
 
+// Nenhum passo do envio pode prender a fila para sempre.
+const STEP_DEADLINE_MS = 90000;
+
 export function createSender({store,getConfig,whatsapp,canSend,canPilot=()=>false,prepare=prepareContent,
-  generateMessage=generateWAMessage,now=Date.now}) {
+  generateMessage=generateWAMessage,now=Date.now,deadlineMs=STEP_DEADLINE_MS}) {
   let busy = false;
+  const within = async work => {
+    let timer;
+    try {
+      return await Promise.race([work,new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('send_deadline')),deadlineMs); })]);
+    } finally { clearTimeout(timer); }
+  };
   return async () => {
     if (busy || !whatsapp.isReady()) return;
     const config = getConfig();
@@ -57,11 +66,11 @@ export function createSender({store,getConfig,whatsapp,canSend,canPilot=()=>fals
       const resolveDestination=()=>pilot && payload.destinationAlias==='self' ? whatsapp.ownDestination() : getConfig().destinations[payload.destinationAlias];
       const destination = resolveDestination();
       if ((!pilot && !destination?.verified) || !destination || destination.jid !== job.destination) throw new Error('destination_changed');
-      await whatsapp.verifyDestination(destination);
+      await within(whatsapp.verifyDestination(destination));
       const socket = whatsapp.socket();
-      const content = await prepare(payload,socket);
-      const wire = await generateMessage(destination.jid,content,{messageId:job.message_id,
-        userJid:socket.user?.id || whatsapp.ownDestination?.().jid,upload:socket.waUploadToServer,logger:messageLogger});
+      const content = await within(prepare(payload,socket));
+      const wire = await within(generateMessage(destination.jid,content,{messageId:job.message_id,
+        userJid:socket.user?.id || whatsapp.ownDestination?.().jid,upload:socket.waUploadToServer,logger:messageLogger}));
       if (wire?.key?.id !== job.message_id || wire.key.remoteJid !== job.destination || !wire.message) {
         throw new Error('invalid_generated_message');
       }
@@ -76,7 +85,8 @@ export function createSender({store,getConfig,whatsapp,canSend,canPilot=()=>fals
       store.saveWireMessage(job,proto.Message.encode(wire.message).finish());
       store.setSetting('last_dispatch_at',now());
       dispatched = true;
-      await socket.relayMessage(destination.jid,wire.message,{messageId:job.message_id});
+      // Depois de despachar, estourar o prazo vira "incerto": nunca reenvia.
+      await within(socket.relayMessage(destination.jid,wire.message,{messageId:job.message_id}));
       if (store.job(job.id).state === 'dispatching') {
         store.updateJob(job.id,'unknown','awaiting_whatsapp_ack');
       }

@@ -64,6 +64,18 @@ class ReadyAlertTest(unittest.TestCase):
         self.run_at(0, "outage", ["scan_stale", "version_mismatch"])
         self.assertEqual(len(self.sent), 1)
 
+    def test_broken_monitor_reports_after_three_failures_and_clears(self):
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(monitor.subprocess, "run", return_value=failed), mock.patch("builtins.print"):
+            with mock.patch.object(monitor.time, "time", return_value=2_000_000):
+                for _ in range(5):
+                    self.assertEqual(monitor.run(), 1)
+        self.assertEqual([title for title, _ in self.sent], ["UOL: monitor com falha"])
+        done = SimpleNamespace(returncode=0, stdout=json.dumps({"state": "healthy", "reasons": []}), stderr="")
+        with mock.patch.object(monitor.subprocess, "run", return_value=done), mock.patch("builtins.print"):
+            self.assertEqual(monitor.run(), 0)
+        self.assertFalse(os.path.exists(monitor.STATE_FILE + ".failures"))
+
     def test_pending_items_without_release_alert_at_once(self):
         self.run_at(0, "degraded", ["dead_letters"])
         self.assertEqual(len(self.sent), 1)
