@@ -307,6 +307,17 @@ class SupervisorTests(unittest.TestCase):
             self.assertEqual(len(self.sent), expected, hours)
         self.assertIn('AINDA ABERTO desde 2026-10-10', self.sent[-1]['message'])
 
+    def test_open_problem_without_recovery_proof_is_repeated_too(self):
+        # Production on 30/11: two incidents from October stayed active, silent, with no current signal.
+        self.supervisor.state['incidents']['push_settlement'] = {'message': 'Sinal sem confirmação.', 'critical': False,
+            'active': True, 'openedAt': iso(self.now - 40 * 86400)}
+        for hours, expected in [(0, 1), (1, 1), (24, 2)]:
+            self.now += hours * 3600
+            self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+            self.supervisor.run_once(self.healthy())
+            self.assertEqual(len(self.sent), expected, hours)
+        self.assertIn('SEM CONFIRMAÇÃO DE RECUPERAÇÃO', self.sent[0]['message'])
+
     def test_publish_uses_the_private_bridge_envelope(self):
         seen = {}
 

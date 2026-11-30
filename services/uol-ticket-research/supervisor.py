@@ -502,6 +502,12 @@ class Supervisor:
         for key, old in previous.items():
             if old.get('active') and key not in issues:
                 if not self.stable_recovery(old, key, sources, now):
+                    # The condition stopped showing but nothing proved it recovered: it is still open.
+                    noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
+                    if not old.get('recovery') and noticed is not None and now - noticed >= REMINDER_SECONDS:
+                        changes.append(('SEM CONFIRMAÇÃO DE RECUPERAÇÃO desde ' + str(old.get('openedAt', ''))[:10] + ': '
+                                        + str(old.get('message', key))[:200], bool(old.get('critical'))))
+                        old['lastNoticeAt'] = iso(now)
                     continue
                 changes.append(('RECUPERADO: ' + key.split(':', 1)[0] + ' voltou a apresentar evidência de funcionamento.', True))
                 old.update(active=False, recoveredAt=iso(now))
