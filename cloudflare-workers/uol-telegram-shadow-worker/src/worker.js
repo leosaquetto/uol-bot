@@ -101,6 +101,7 @@ import {
   theaterHoldUntil,
 } from "./theater-group.js";
 import { imageCircuitCooldownMinutes, nextImageCircuitState } from "./image-strategy.js";
+import { debtCutoff, debtGraceHours, isAgedDebt } from "./delivery-debt.js";
 import {
   classifyDeliveryRow,
   deliveryConfiguration,
@@ -596,6 +597,8 @@ function rowToOffer(row) {
     groupedOffers: parseGroupedOffers(row.group_items_json),
   };
 }
+
+const ENRICHMENT_MAX_FAILURES = 10;
 
 export class UolTelegramShadow extends DurableObject {
   constructor(ctx, env) {
@@ -3000,6 +3003,7 @@ export class UolTelegramShadow extends DurableObject {
       600,
     );
     const mainGraceCutoff = new Date(now.getTime() - mainGraceSeconds * 1_000).toISOString();
+    const cutoff = debtCutoff(this.env, now.getTime());
     const ambiguousRetrySeconds = envNumber(
       this.env,
       "MAIN_AMBIGUOUS_RETRY_SECONDS",
@@ -3014,6 +3018,8 @@ export class UolTelegramShadow extends DurableObject {
       `SELECT id, COALESCE(NULLIF(title, ''), preview_title) AS title, status,
               link, first_seen_at,
               delivery_unknown_target, delivery_dead_letter_reason,
+              delivery_unknown_at, delivery_dead_letter_at,
+              canal2_delivery_unknown_at, discord_delivery_unknown_at,
               main_delivery_error, main_delivery_unknown_at,
               canal2_delivery_error, discord_delivery_error,
               comment_delivery_error, comment_delivery_unknown_at
@@ -3028,7 +3034,7 @@ export class UolTelegramShadow extends DurableObject {
             AND NOT (status = 'delivery_quarantined' AND
               delivery_quarantine_reason = 'unknown_closed_unverified:main')
           )
-       ORDER BY first_seen_at ASC
+       ORDER BY first_seen_at DESC
        LIMIT 20`,
       mainGraceCutoff,
     ).toArray().map((row) => {
@@ -3057,10 +3063,17 @@ export class UolTelegramShadow extends DurableObject {
       if (theaterHold > 0 && now.getTime() < theaterHold + mainGraceSeconds * 1_000) {
         return null;
       }
+      const aged = commentUnknown
+        ? isAgedDebt(cutoff, row.comment_delivery_unknown_at)
+        : row.status === "delivery_dead_letter"
+          ? isAgedDebt(cutoff, row.delivery_dead_letter_at)
+          : row.status === "delivery_unknown" && isAgedDebt(cutoff, row.delivery_unknown_at,
+            row.main_delivery_unknown_at, row.canal2_delivery_unknown_at, row.discord_delivery_unknown_at);
       return {
         id: row.id,
         title: row.title,
         target,
+        aged,
         state: slowMain
           ? "main_delivery_slow"
           : commentUnknown
@@ -3082,7 +3095,8 @@ export class UolTelegramShadow extends DurableObject {
               main_sold_out_synced_at, main_sold_out_attempts, main_sold_out_error,
               canal2_sold_out_synced_at, canal2_sold_out_attempts, canal2_sold_out_error,
               comment_sent_at, discussion_message_id,
-              comment_delivery_attempts, comment_delivery_error
+              comment_delivery_attempts, comment_delivery_error,
+              sold_out_at, restocked_at, decision_at
        FROM offers
        WHERE
          (status = 'restocked_pending_sync' AND (
@@ -3098,7 +3112,7 @@ export class UolTelegramShadow extends DurableObject {
          (comment_sent_at = '' AND discussion_message_id > 0 AND
            comment_delivery_attempts >= ? AND
            comment_delivery_error <> 'historical_unknown_closed')
-       ORDER BY first_seen_at ASC
+       ORDER BY first_seen_at DESC
        LIMIT 20`,
       maxAttempts,
       maxAttempts,
@@ -3114,6 +3128,7 @@ export class UolTelegramShadow extends DurableObject {
           title: row.title,
           target: "comment",
           state: "dead_letter",
+          aged: isAgedDebt(cutoff, row.decision_at),
           error: row.comment_delivery_error || "comment_delivery_attempts_exhausted",
         };
       }
@@ -3281,10 +3296,10 @@ export class UolTelegramShadow extends DurableObject {
       "SELECT summary FROM incidents WHERE key = ?", key,
     ).toArray()[0];
     let title = "";
-    if (key.startsWith("ticket-delivery:")) {
+    if (["ticket-delivery", "offer-dismissed", "whatsapp-dismissed"].includes(event.kind)) {
       title = this.sqlExec(
         "SELECT COALESCE(NULLIF(title, ''), preview_title) AS title FROM offers WHERE id = ?",
-        key.slice("ticket-delivery:".length),
+        key.slice(event.kind.length + 1),
       ).toArray()[0]?.title || "";
     }
     return operationalAlertDetail(event.kind, {
@@ -3513,7 +3528,54 @@ export class UolTelegramShadow extends DurableObject {
     return at - previous.since >= 5 * 60_000;
   }
 
+  // Fila de avisos cheia não pode parar o lote nem a passada de saúde.
+  noticeDismissal(signal, now) {
+    try { this.enqueueOperationalAlert(signal, false, now); }
+    catch (error) { logEvent("error", "uol_dismissal_notice_failed", { key: signal.key, error: sanitizeError(error) }); }
+  }
+
+  // Entrega esgotada ou incerta que ninguém resolveu no prazo: sai da fila sem reenviar e fica no histórico.
+  dismissStuckBeeperDeliveries(now = new Date()) {
+    const maxAttempts = envNumber(this.env, "DELIVERY_MAX_ATTEMPTS", 10, 1, 50);
+    const cutoff = debtCutoff(this.env, now.getTime());
+    const rows = this.sqlExec(
+      `SELECT q.offer_id, q.attempts, q.last_error, o.delivery_generation,
+              COALESCE(NULLIF(o.title, ''), o.preview_title) AS title,
+              (SELECT e.occurred_at FROM delivery_events e
+                WHERE e.offer_id = q.offer_id AND e.target = 'beeper'
+                ORDER BY e.occurred_at DESC LIMIT 1) AS debt_at
+         FROM beeper_delivery_queue AS q INDEXED BY beeper_delivery_pending_v25
+         LEFT JOIN offers AS o ON o.id = q.offer_id
+        WHERE q.sent_at = '' AND q.in_flight_at = '' AND q.attempts >= ?
+          AND q.last_error <> 'closed_unverified'
+        ORDER BY q.offer_id ASC
+        LIMIT 8`,
+      maxAttempts,
+    ).toArray().filter((row) => isAgedDebt(cutoff, row.debt_at));
+    for (const row of rows) {
+      this.sqlExec(
+        `UPDATE beeper_delivery_queue SET next_attempt_at = '', last_error = 'closed_unverified'
+          WHERE offer_id = ? AND sent_at = '' AND in_flight_at = ''`,
+        row.offer_id,
+      );
+      this.recordDeliveryLedgerEvent({ dedupeKey: `${row.offer_id}|beeper|closed_unverified`,
+        offerId: row.offer_id, target: "beeper", operation: "delivery", state: "closed_unverified",
+        attempt: Number(row.attempts || 0), generation: Number(row.delivery_generation || 1),
+        occurredAt: now.toISOString(), error: String(row.last_error || "") });
+      this.noticeDismissal({ key: `whatsapp-dismissed:${row.offer_id}`, severity: "warning",
+        summary: "WhatsApp sem confirmação foi dispensado, sem reenvio. Confira no grupo",
+        details: String(row.title || row.offer_id).slice(0, 180) }, now);
+    }
+    if (rows.length) {
+      const diagnostics = this.beeperQueueDiagnostics(maxAttempts, now);
+      this.updateBeeperRuntimeSnapshot({ pending: diagnostics.pending, exhausted: diagnostics.exhausted,
+        unknown: diagnostics.unknown, lastErrorCode: "" });
+    }
+    return rows.length;
+  }
+
   async processOperationalHealth(now = new Date()) {
+    this.dismissStuckBeeperDeliveries(now);
     const api = this.runtimeSnapshot("api");
     const apiContract = this.runtimeSnapshot("api_contract");
     const sourceHealth = this.runtimeSnapshot("source_health");
@@ -4134,7 +4196,7 @@ export class UolTelegramShadow extends DurableObject {
               main_message_id, main_message_kind
        FROM offers
        WHERE status = 'pending_enrichment'
-       ORDER BY ${priorityOrder} first_seen_at ASC
+       ORDER BY ${priorityOrder} detail_attempts ASC, first_seen_at ASC
        LIMIT ?`,
       ...priority,
       batchSize,
@@ -4149,10 +4211,11 @@ export class UolTelegramShadow extends DurableObject {
       partnerImageUrl: row.partner_image_url,
       partnerName: row.partner_name,
     });
-    const enriched = cards.map((card) => (
-      (card.apiDetail ? prepareImmediateApiOffer(card) : null) ||
-      prepareImmediateListingOffer(card)
-    ));
+    const enriched = cards.map((card) => {
+      try {
+        return (card.apiDetail ? prepareImmediateApiOffer(card) : null) || prepareImmediateListingOffer(card);
+      } catch (failure) { return { id: card.id, failure }; }
+    });
     let wouldSendMain = 0;
     let wouldSendCanal2 = 0;
 
@@ -4160,112 +4223,118 @@ export class UolTelegramShadow extends DurableObject {
       const offer = enriched[index];
       const previousAttempts = Number(pendingRows[index]?.detail_attempts || 0);
       const attempts = previousAttempts + 1;
-      if (!offer.detailOk && attempts < 3) {
-        this.sqlExec(
-          `UPDATE offers
-           SET detail_attempts = ?, detail_error = ?, detail_quality = ?
-           WHERE id = ?`,
-          attempts,
-          offer.detailError,
-          offer.quality,
-          offer.id,
-        );
-        continue;
-      }
+      try {
+        if (offer.failure) throw offer.failure;
+        if (!offer.detailOk && attempts < 3) {
+          this.sqlExec(
+            `UPDATE offers
+             SET detail_attempts = ?, detail_error = ?, detail_quality = ?
+             WHERE id = ?`,
+            attempts,
+            offer.detailError,
+            offer.quality,
+            offer.id,
+          );
+          continue;
+        }
 
-      const keys = await buildDedupeKeys(offer);
-      const resendThreshold = new Date(
-        now.getTime() -
-          envNumber(this.env, "RECENT_RESEND_BLOCK_HOURS", 168, 1, 720) * 3_600_000,
-      ).toISOString();
-      const sourceKey = offerSourceKey(offer.link);
-      const [sourcePartner, sourceCode] = sourceKey.split("|");
-      const sourceClause = sourceKey ? "AND LOWER(link) LIKE ?" : "";
-      const duplicateCandidates = this.sqlExec(
-        `SELECT id, link FROM offers
-         WHERE id <> ?
-           ${sourceClause}
-           AND (
-             (dedupe_key <> '' AND dedupe_key IN (?, ?))
-             OR (loose_dedupe_key <> '' AND loose_dedupe_key IN (?, ?))
-             OR (title_validity_key <> '' AND title_validity_key = ?)
-           )
-           AND (
-             main_sent_at >= ?
-             OR status = 'baseline'
-             OR (
-               decision_at >= ?
-               AND status IN (
-                 'delivery_pending', 'partial_delivery', 'shadow_candidate',
-                 'delivery_unknown', 'delivery_quarantined'
+        const keys = await buildDedupeKeys(offer);
+        const resendThreshold = new Date(
+          now.getTime() -
+            envNumber(this.env, "RECENT_RESEND_BLOCK_HOURS", 168, 1, 720) * 3_600_000,
+        ).toISOString();
+        const sourceKey = offerSourceKey(offer.link);
+        const [sourcePartner, sourceCode] = sourceKey.split("|");
+        // instr em vez de LIKE: o SQLite do Durable Object recusa padrão LIKE acima de 50 bytes.
+      const sourceClause = sourceKey ? "AND instr(LOWER(link), ?) > 0" : "";
+        const duplicateCandidates = this.sqlExec(
+          `SELECT id, link FROM offers
+           WHERE id <> ?
+             ${sourceClause}
+             AND (
+               (dedupe_key <> '' AND dedupe_key IN (?, ?))
+               OR (loose_dedupe_key <> '' AND loose_dedupe_key IN (?, ?))
+               OR (title_validity_key <> '' AND title_validity_key = ?)
+             )
+             AND (
+               main_sent_at >= ?
+               OR status = 'baseline'
+               OR (
+                 decision_at >= ?
+                 AND status IN (
+                   'delivery_pending', 'partial_delivery', 'shadow_candidate',
+                   'delivery_unknown', 'delivery_quarantined'
+                 )
                )
              )
-           )
-         ORDER BY first_seen_at DESC, id ASC
-         LIMIT 32`,
-        offer.id,
-        ...(sourceKey ? [`%/${sourcePartner}/${sourceCode}-%`] : []),
-        keys.dedupeKey,
-        keys.legacyDedupeKey,
-        keys.looseDedupeKey,
-        keys.legacyLooseDedupeKey,
-        keys.titleValidityKey,
-        resendThreshold,
-        resendThreshold,
-      ).toArray();
-      const duplicate = duplicateCandidates.find((candidate) => {
-        if (!sourceKey) return true;
-        return offerSourceKey(candidate.link) === sourceKey;
-      });
+           ORDER BY first_seen_at DESC, id ASC
+           LIMIT 32`,
+          offer.id,
+          ...(sourceKey ? [`/${sourcePartner}/${sourceCode}-`] : []),
+          keys.dedupeKey,
+          keys.legacyDedupeKey,
+          keys.looseDedupeKey,
+          keys.legacyLooseDedupeKey,
+          keys.titleValidityKey,
+          resendThreshold,
+          resendThreshold,
+        ).toArray();
+        const duplicate = duplicateCandidates.find((candidate) => {
+          if (!sourceKey) return true;
+          return offerSourceKey(candidate.link) === sourceKey;
+        });
 
-      const decision = duplicate
-        ? {
-            eligible: false,
-            discardReason: "duplicada_conteudo",
-            wouldSendMain: false,
-            wouldSendCanal2: false,
-          }
-        : decideShadowDelivery(offer, {
-            now,
-            maxValidFromAgeHours: envNumber(this.env, "MAX_VALID_FROM_AGE_HOURS", 36, 1, 720),
-          });
-      const currentMode = this.currentDeliveryMode();
-      const deliveryGeneration = this.currentDeliveryGeneration();
-      const status = decision.eligible
-        ? (currentMode === "live" ? "delivery_pending" : "shadow_candidate")
-        : "discarded";
-      const decisionAt = now.toISOString();
-      this.sqlExec(
-        `UPDATE offers SET
-          title = ?, image_url = ?, validity = ?, description = ?,
-          dedupe_key = ?, loose_dedupe_key = ?, title_validity_key = ?,
-          detail_quality = ?,
-          detail_attempts = ?, detail_error = ?, decision_at = ?,
-          would_send_main = ?, would_send_canal2 = ?, discard_reason = ?,
-          status = ?, delivery_mode = ?, delivery_generation = ?,
-          delivery_quarantine_reason = ''
-         WHERE id = ?`,
-        offer.title,
-        offer.imageUrl,
-        offer.validity,
-        offer.description,
-        keys.dedupeKey,
-        keys.looseDedupeKey,
-        keys.titleValidityKey,
-        offer.quality,
-        attempts,
-        offer.detailError,
-        decisionAt,
-        decision.wouldSendMain ? 1 : 0,
-        decision.wouldSendCanal2 ? 1 : 0,
-        decision.discardReason,
-        status,
-        currentMode,
-        deliveryGeneration,
-        offer.id,
-      );
-      wouldSendMain += decision.wouldSendMain ? 1 : 0;
-      wouldSendCanal2 += decision.wouldSendCanal2 ? 1 : 0;
+        const decision = duplicate
+          ? {
+              eligible: false,
+              discardReason: "duplicada_conteudo",
+              wouldSendMain: false,
+              wouldSendCanal2: false,
+            }
+          : decideShadowDelivery(offer, {
+              now,
+              maxValidFromAgeHours: envNumber(this.env, "MAX_VALID_FROM_AGE_HOURS", 36, 1, 720),
+            });
+        const currentMode = this.currentDeliveryMode();
+        const deliveryGeneration = this.currentDeliveryGeneration();
+        const status = decision.eligible
+          ? (currentMode === "live" ? "delivery_pending" : "shadow_candidate")
+          : "discarded";
+        const decisionAt = now.toISOString();
+        this.sqlExec(
+          `UPDATE offers SET
+            title = ?, image_url = ?, validity = ?, description = ?,
+            dedupe_key = ?, loose_dedupe_key = ?, title_validity_key = ?,
+            detail_quality = ?,
+            detail_attempts = ?, detail_error = ?, decision_at = ?,
+            would_send_main = ?, would_send_canal2 = ?, discard_reason = ?,
+            status = ?, delivery_mode = ?, delivery_generation = ?,
+            delivery_quarantine_reason = ''
+           WHERE id = ?`,
+          offer.title,
+          offer.imageUrl,
+          offer.validity,
+          offer.description,
+          keys.dedupeKey,
+          keys.looseDedupeKey,
+          keys.titleValidityKey,
+          offer.quality,
+          attempts,
+          offer.detailError,
+          decisionAt,
+          decision.wouldSendMain ? 1 : 0,
+          decision.wouldSendCanal2 ? 1 : 0,
+          decision.discardReason,
+          status,
+          currentMode,
+          deliveryGeneration,
+          offer.id,
+        );
+        wouldSendMain += decision.wouldSendMain ? 1 : 0;
+        wouldSendCanal2 += decision.wouldSendCanal2 ? 1 : 0;
+      } catch (error) {
+        this.recordEnrichmentFailure(offer.id, attempts, error, now);
+      }
     }
 
     return {
@@ -4273,6 +4342,27 @@ export class UolTelegramShadow extends DurableObject {
       wouldSendMain,
       wouldSendCanal2,
     };
+  }
+
+  // Uma oferta com erro vai para o fim da fila e, depois de várias tentativas, é dispensada com aviso.
+  // Falha do armazenamento vale para todas: sobe, para não dispensar oferta boa.
+  recordEnrichmentFailure(id, attempts, error, now) {
+    const message = sanitizeError(error);
+    if (/quota|exceeded|rows (read|written)|SQLITE_(FULL|BUSY|IOERR)/i.test(message)) throw error;
+    const dismissed = attempts >= ENRICHMENT_MAX_FAILURES ? 1 : 0;
+    this.sqlExec(
+      `UPDATE offers SET detail_attempts = ?, detail_error = ?,
+         status = CASE WHEN ? THEN 'discarded' ELSE status END,
+         discard_reason = CASE WHEN ? THEN 'erro_processamento' ELSE discard_reason END,
+         decision_at = CASE WHEN ? THEN ? ELSE decision_at END
+       WHERE id = ? AND status = 'pending_enrichment'`,
+      attempts, message.slice(0, 240), dismissed, dismissed, dismissed, now.toISOString(), id,
+    );
+    logEvent("error", "uol_offer_processing_failed", { offerId: id, attempt: attempts, dismissed: Boolean(dismissed), error: message });
+    if (dismissed) {
+      this.noticeDismissal({ key: `offer-dismissed:${id}`, severity: "warning",
+        summary: "Uma oferta foi dispensada por erro no processamento", details: `${id}: ${message}`.slice(0, 240) }, now);
+    }
   }
 
   refreshDeliveryStatus(id, now = new Date()) {
@@ -4620,63 +4710,67 @@ export class UolTelegramShadow extends DurableObject {
     const actionable = [];
 
     for (let candidate of candidates) {
-      // Ofertas de teatro ficam retidas e, ao sair, as da mesma peça viram uma
-      // única mensagem em lista. Shows nunca passam por aqui.
-      if (isTheaterLink(candidate.link)) {
-        if (isTheaterHeld(candidate, now, this.env)) continue;
-        candidate = this.mergeTheaterGroup(candidate, now, generation);
-        if (!candidate) continue;
-      }
-      const row = candidate;
-      const rowIsPriority = priority.has(row.id);
-      const rowIsRecentPriority = budget.reason === "quota_reserve" &&
-        isRecentDeliveryDecision(row, now);
-      const priorityMayUseSecondary = !budget.deferSecondary || (
-        budget.reason === "quota_reserve" && (
-          (rowIsPriority && budget.allowPrioritySecondary) ||
-          rowIsRecentPriority
-        )
-      );
-      const rowTargets = budget.deferSecondary && !priorityMayUseSecondary
-        ? effectiveTargets.includes("main") ? ["main"] : []
-        : effectiveTargets;
-      if (!rowTargets.length) continue;
-      const classification = classifyDeliveryRow(row, configuration, {
-        ticket: isTicketCampaign(rowToOffer(row)),
-        maxAttempts,
-        inFlightStaleSeconds,
-        targetNames: rowTargets,
-        now,
-      });
-      for (const target of classification.staleUnknownTargets || []) {
-        const columns = {
-          main: ["main_delivery_in_flight_at", "main_delivery_unknown_at"],
-          canal2: ["canal2_delivery_in_flight_at", "canal2_delivery_unknown_at"],
-          discord: ["discord_delivery_in_flight_at", "discord_delivery_unknown_at"],
-        }[target];
-        if (!columns) continue;
-        this.sqlExec(
-          `UPDATE offers SET ${columns[0]} = '', ${columns[1]} = ?,
-             status = 'delivery_unknown', delivery_unknown_at = ?,
-             delivery_unknown_target = ? WHERE id = ? AND delivery_generation = ?
-               AND ${columns[0]} = ? AND ${target}_delivery_attempts = ?`,
-          now.toISOString(),
-          now.toISOString(),
-          target,
-          row.id, generation, row[columns[0]], row[`${target}_delivery_attempts`],
+      try {
+        // Ofertas de teatro ficam retidas e, ao sair, as da mesma peça viram uma
+        // única mensagem em lista. Shows nunca passam por aqui.
+        if (isTheaterLink(candidate.link)) {
+          if (isTheaterHeld(candidate, now, this.env)) continue;
+          candidate = this.mergeTheaterGroup(candidate, now, generation);
+          if (!candidate) continue;
+        }
+        const row = candidate;
+        const rowIsPriority = priority.has(row.id);
+        const rowIsRecentPriority = budget.reason === "quota_reserve" &&
+          isRecentDeliveryDecision(row, now);
+        const priorityMayUseSecondary = !budget.deferSecondary || (
+          budget.reason === "quota_reserve" && (
+            (rowIsPriority && budget.allowPrioritySecondary) ||
+            rowIsRecentPriority
+          )
         );
-      }
-      if (classification.state === "actionable") {
-        actionable.push({
-          row,
-          classification,
-          recentPriority: rowIsRecentPriority,
+        const rowTargets = budget.deferSecondary && !priorityMayUseSecondary
+          ? effectiveTargets.includes("main") ? ["main"] : []
+          : effectiveTargets;
+        if (!rowTargets.length) continue;
+        const classification = classifyDeliveryRow(row, configuration, {
+          ticket: isTicketCampaign(rowToOffer(row)),
+          maxAttempts,
+          inFlightStaleSeconds,
           targetNames: rowTargets,
+          now,
         });
-      } else {
-        // Aggregate status is always computed against every required target,
-        // even when this invocation owns only the critical or maintenance set.
-        this.refreshDeliveryStatus(classification.staleUnknownTargets?.length ? row.id : row, now);
+        for (const target of classification.staleUnknownTargets || []) {
+          const columns = {
+            main: ["main_delivery_in_flight_at", "main_delivery_unknown_at"],
+            canal2: ["canal2_delivery_in_flight_at", "canal2_delivery_unknown_at"],
+            discord: ["discord_delivery_in_flight_at", "discord_delivery_unknown_at"],
+          }[target];
+          if (!columns) continue;
+          this.sqlExec(
+            `UPDATE offers SET ${columns[0]} = '', ${columns[1]} = ?,
+               status = 'delivery_unknown', delivery_unknown_at = ?,
+               delivery_unknown_target = ? WHERE id = ? AND delivery_generation = ?
+                 AND ${columns[0]} = ? AND ${target}_delivery_attempts = ?`,
+            now.toISOString(),
+            now.toISOString(),
+            target,
+            row.id, generation, row[columns[0]], row[`${target}_delivery_attempts`],
+          );
+        }
+        if (classification.state === "actionable") {
+          actionable.push({
+            row,
+            classification,
+            recentPriority: rowIsRecentPriority,
+            targetNames: rowTargets,
+          });
+        } else {
+          // Aggregate status is always computed against every required target,
+          // even when this invocation owns only the critical or maintenance set.
+          this.refreshDeliveryStatus(classification.staleUnknownTargets?.length ? row.id : row, now);
+        }
+      } catch (error) {
+        logEvent("error", "uol_delivery_candidate_failed", { offerId: candidate?.id || "", error: sanitizeError(error) });
       }
     }
 
@@ -5289,10 +5383,15 @@ export class UolTelegramShadow extends DurableObject {
     return { applied: true, reset };
   }
 
-  beeperQueueDiagnostics(maxAttempts) {
+  beeperQueueDiagnostics(maxAttempts, now = new Date()) {
     const rows = this.sqlExec(
       `SELECT q.offer_id, q.attempts, q.next_attempt_at, q.in_flight_at,
               q.last_error,
+              CASE WHEN q.attempts >= ? OR q.last_error LIKE 'ambiguous:%' THEN (
+                SELECT e.occurred_at FROM delivery_events e
+                 WHERE e.offer_id = q.offer_id AND e.target = 'beeper'
+                 ORDER BY e.occurred_at DESC LIMIT 1
+              ) ELSE '' END AS debt_at,
               CASE WHEN (
                 lower(COALESCE(o.link, '')) LIKE '%/campanhasdeingresso/%' OR
                 lower(COALESCE(o.category, '')) LIKE '%campanhasdeingresso%'
@@ -5303,8 +5402,13 @@ export class UolTelegramShadow extends DurableObject {
         WHERE q.sent_at = '' AND ${beeperPendingDeliverySql("o.link")}
         ORDER BY q.offer_id ASC
         LIMIT 512`,
+      maxAttempts,
     ).toArray();
+    const cutoff = debtCutoff(this.env, now);
+    const aged = rows.filter((row) => isAgedDebt(cutoff, row.debt_at));
     return {
+      agedExhausted: aged.filter((row) => Number(row.attempts || 0) >= maxAttempts).length,
+      agedUnknown: aged.filter((row) => String(row.last_error || "").startsWith("ambiguous:")).length,
       pending: rows.length,
       exhausted: rows.filter((row) => Number(row.attempts || 0) >= maxAttempts).length,
       unknown: rows.filter((row) => String(row.last_error || "").startsWith("ambiguous:"))
@@ -7090,8 +7194,13 @@ export class UolTelegramShadow extends DurableObject {
     if (this.scanInFlight) {
       return { ok: false, outcome: "scan_in_progress", source };
     }
-    const storageReadStartedAt = Number(this.storageUsage.rowsRead || 0);
     this.scanInFlight = true;
+    // Qualquer erro, inclusive na preparação, precisa soltar a trava; senão nenhuma varredura volta a rodar.
+    try { return await this.runScan(source); } finally { this.scanInFlight = false; }
+  }
+
+  async runScan(source) {
+    const storageReadStartedAt = Number(this.storageUsage.rowsRead || 0);
     const startedAt = new Date();
     const previousApi = this.runtimeSnapshot("api");
     const previousTicketListing = this.runtimeSnapshot("ticket_listing");
@@ -7390,6 +7499,7 @@ export class UolTelegramShadow extends DurableObject {
     } catch (error) {
       run.error = sanitizeError(error);
       run.outcome = "failed";
+      await this.deliverPendingAfterFailure(run, source);
     } finally {
       run.finishedAt = new Date().toISOString();
       runFailureStreak = run.error || run.outcome === "failed" ? runFailureStreak + 1 : 0;
@@ -7995,6 +8105,21 @@ export class UolTelegramShadow extends DurableObject {
     return result;
     } finally {
       this.maintenanceInFlight = false;
+    }
+  }
+
+  // A descoberta falhou; o que já estava pronto sai mesmo assim. As reservas atômicas impedem repetir envio.
+  async deliverPendingAfterFailure(run, source) {
+    try {
+      const delivered = await this.withStorageStage("delivery", () => this.processDeliveryQueue(new Date(), {
+        waitForMainImage: true, targetNames: ["main", "canal2"],
+      }));
+      run.mainSent += delivered.mainSent;
+      run.canal2Sent += delivered.canal2Sent;
+      run.deliveryFailed += delivered.failed;
+      this.scheduleDiscordDelivery({ rows: delivered.selectedRows, recoveryRows: delivered.recentSecondaryRows, source });
+    } catch (error) {
+      logEvent("error", "uol_delivery_after_failed_scan", { error: sanitizeError(error) });
     }
   }
 
@@ -9293,6 +9418,7 @@ export class UolTelegramShadow extends DurableObject {
     );
     const maintenanceRecentlyCompleted = Number.isFinite(lastMaintenanceAt) &&
       now - lastMaintenanceAt <= Math.max(120_000, maintenanceIntervalSeconds * 6_000);
+    const debtLimit = debtCutoff(this.env, now);
     const incidents = this.sqlExec(
       `SELECT
          SUM(CASE WHEN status = 'active' AND severity = 'critical' THEN 1 ELSE 0 END)
@@ -9328,13 +9454,54 @@ export class UolTelegramShadow extends DurableObject {
            comment_sent_at = '' AND discussion_message_id > 0 AND
            comment_delivery_attempts >= ? AND
            comment_delivery_error <> 'historical_unknown_closed'
-           THEN 1 ELSE 0 END) AS comment_dead_letter
+           THEN 1 ELSE 0 END) AS comment_dead_letter,
+         SUM(CASE WHEN status = 'delivery_dead_letter' AND delivery_dead_letter_at <> ''
+           AND delivery_dead_letter_at < ? THEN 1 ELSE 0 END) AS aged_dead_letter,
+         SUM(CASE WHEN status = 'delivery_unknown'
+           AND MAX(delivery_unknown_at, main_delivery_unknown_at, canal2_delivery_unknown_at,
+             discord_delivery_unknown_at) <> ''
+           AND MAX(delivery_unknown_at, main_delivery_unknown_at, canal2_delivery_unknown_at,
+             discord_delivery_unknown_at) < ? THEN 1 ELSE 0 END) AS aged_unknown,
+         SUM(CASE WHEN comment_delivery_unknown_at <> '' AND comment_delivery_unknown_at < ?
+           THEN 1 ELSE 0 END) AS aged_comment_unknown,
+         SUM(CASE WHEN
+           status = 'restocked_pending_sync' AND restocked_at <> '' AND restocked_at < ? AND (
+             (main_restock_synced_at = '' AND main_restock_attempts >= ?) OR
+             (
+               would_send_canal2 = 1 AND canal2_message_id > 0 AND
+               canal2_restock_synced_at = '' AND canal2_restock_attempts >= ?
+             )
+           ) THEN 1 ELSE 0 END) AS aged_restock,
+         SUM(CASE WHEN
+           status = 'sold_out' AND sold_out_at <> '' AND sold_out_at < ? AND (
+             (main_sold_out_synced_at = '' AND main_sold_out_attempts >= ?) OR
+             (
+               would_send_canal2 = 1 AND canal2_message_id > 0 AND
+               canal2_sold_out_synced_at = '' AND canal2_sold_out_attempts >= ?
+             )
+           ) THEN 1 ELSE 0 END) AS aged_sold_out,
+         SUM(CASE WHEN
+           comment_sent_at = '' AND discussion_message_id > 0 AND
+           comment_delivery_attempts >= ? AND decision_at <> '' AND decision_at < ? AND
+           comment_delivery_error <> 'historical_unknown_closed'
+           THEN 1 ELSE 0 END) AS aged_comment_dead_letter
        FROM offers`,
       maxAttempts,
       maxAttempts,
       maxAttempts,
       maxAttempts,
       maxAttempts,
+      debtLimit,
+      debtLimit,
+      debtLimit,
+      debtLimit,
+      maxAttempts,
+      maxAttempts,
+      debtLimit,
+      maxAttempts,
+      maxAttempts,
+      maxAttempts,
+      debtLimit,
     ).one();
     const telegram = telegramConfiguration(this.env);
     const beeperConfiguration = beeperGatewayConfiguration(this.env);
@@ -9353,14 +9520,22 @@ export class UolTelegramShadow extends DurableObject {
     const deliveryConfigured = configuration.main.ready &&
       configuration.canal2.ready && configuration.discord.ready && beeperReady;
     const criticalIncidents = Number(incidents.critical || 0);
+    const agedDeliveryDebt = {
+      deadLetters: Number(queue.aged_dead_letter || 0) + beeperQueue.agedExhausted,
+      unknown: Number(queue.aged_unknown || 0) + Number(queue.aged_comment_unknown || 0) +
+        beeperQueue.agedUnknown,
+      maintenanceDeadLetters: Number(queue.aged_restock || 0) + Number(queue.aged_sold_out || 0) +
+        Number(queue.aged_comment_dead_letter || 0),
+    };
     const deadLetters = Number(queue.dead_letter || 0) +
-      beeperQueue.exhausted;
+      beeperQueue.exhausted - agedDeliveryDebt.deadLetters;
     const unknown = Number(queue.unknown || 0) + Number(queue.comment_unknown || 0) +
-      beeperQueue.unknown;
+      beeperQueue.unknown - agedDeliveryDebt.unknown;
     const blockedConfiguration = Number(queue.blocked_configuration || 0) +
       Number(beeperConfiguration.enabled && !beeperConfiguration.configured);
     const maintenanceDeadLetters = Number(queue.restock_dead_letter || 0) +
-      Number(queue.sold_out_dead_letter || 0) + Number(queue.comment_dead_letter || 0);
+      Number(queue.sold_out_dead_letter || 0) + Number(queue.comment_dead_letter || 0) -
+      agedDeliveryDebt.maintenanceDeadLetters;
     const storageReadBudget = this.storageUsageSnapshot(new Date(now));
     const apiSnapshot = this.runtimeSnapshot("api");
     const htmlSnapshot = this.runtimeSnapshot("html");
@@ -9421,6 +9596,7 @@ export class UolTelegramShadow extends DurableObject {
       versionId: String(this.env.WORKER_VERSION?.id || ""),
       mode,
       checks,
+      agedDeliveryDebt: { ...agedDeliveryDebt, graceHours: debtGraceHours(this.env) },
       beeper: {
         enabled: beeperConfiguration.enabled,
         configured: beeperConfiguration.configured,

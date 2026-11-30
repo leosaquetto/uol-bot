@@ -29,7 +29,7 @@ export function beeperLinkExcludedSql(linkColumn) {
 }
 
 export function beeperPendingDeliverySql(linkColumn) {
-  return `(q.in_flight_at <> '' OR (q.sent_at = '' AND (
+  return `(q.in_flight_at <> '' OR (q.sent_at = '' AND q.last_error <> 'closed_unverified' AND (
     NOT ${beeperLinkExcludedSql(linkColumn)} OR q.pending_message_id <> '' OR
     q.last_error LIKE 'ambiguous:%' OR
     q.last_error IN ('terminal:idempotency_conflict', 'beeper_in_flight_recovered')

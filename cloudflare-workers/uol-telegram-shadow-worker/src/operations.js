@@ -202,7 +202,7 @@ export function buildIncidentSignals({
     const state = cleanText(issue.state || "falha");
     signals.push({
       key: `delivery-queue:${issue.id}:${target}`,
-      severity: state === "blocked_configuration" ? "warning" : "critical",
+      severity: state === "blocked_configuration" || issue.aged ? "warning" : "critical",
       summary: state === "dead_letter"
         ? "Uma oferta esgotou as tentativas de entrega"
         : state === "unknown"
@@ -247,6 +247,12 @@ const ACTION_HINTS = Object.freeze({
   "ticket-api-expiry": "Ação: renovar UOL_API_AUTHORIZATION antes do vencimento.",
   "ticket-api-contract": "Ação: conferir o contrato da API de ofertas.",
   "delivery-queue": "Ação: conferir /decisions e resolver a entrega.",
+  "offer-dismissed": "Ação: conferir a oferta no Clube UOL; as demais seguiram.",
+  "whatsapp-dismissed": "Ação: conferir o grupo; nada será reenviado.",
+});
+const DISMISSED_SUMMARIES = Object.freeze({
+  "offer-dismissed": "Uma oferta foi dispensada por erro no processamento",
+  "whatsapp-dismissed": "Envio ao WhatsApp sem confirmação foi dispensado",
 });
 
 // Text for one alert, built when it is sent (the outbox keeps metadata only).
@@ -254,7 +260,7 @@ const ACTION_HINTS = Object.freeze({
 // details can carry raw provider errors and must not reach the notification.
 export function operationalAlertDetail(kind, { summary = "", title = "" } = {}) {
   return [
-    cleanText(summary).slice(0, 160),
+    cleanText(summary || DISMISSED_SUMMARIES[kind]).slice(0, 160),
     cleanText(title).slice(0, 180),
     ACTION_HINTS[kind] || "",
   ].filter(Boolean);
