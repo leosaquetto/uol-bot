@@ -88,6 +88,7 @@ function fixture(t, target, { fault, failLedger = false, imageFailure = false } 
   queue.telegramOfferWithImageState = (offer) => ({ offer, imageKey: "" });
   queue.recordImageDelivery = () => { if (imageFailure) throw new Error("synthetic_image_sql_failure"); };
   queue.enqueueBeeperOffer = () => false;
+  queue.mergeTheaterGroup = (candidate) => candidate; // oferta única: nada a agrupar
   queue.resolveTicketDiscordProxies = async () => {};
   queue.sqlExec = (sql, ...params) => {
     if (accepted && failLedger && sql.includes("INSERT OR IGNORE INTO delivery_events")) {

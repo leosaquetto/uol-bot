@@ -18,6 +18,8 @@ const KIND_LABELS = Object.freeze({
   "delivery-slo": "Prazo da fila de entrega",
   "ticket-delivery": "Integridade da entrega de ingressos",
   "delivery-queue": "Fila de entrega",
+  "offer-dismissed": "Oferta dispensada",
+  "whatsapp-dismissed": "WhatsApp dispensado",
   digest: "Resumo do dia",
   monitor: "Monitor",
 });

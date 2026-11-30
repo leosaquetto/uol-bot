@@ -297,7 +297,9 @@ export function reportProductionHealth(snapshot, options = {}, baseline = null, 
     const current = productionBaseline(debt);
     if (current.versionId !== options.expectedVersionId) throw new Error("debt_version_mismatch");
     for (const key of HISTORICAL_COUNTERS) {
-      if (current.checks[key] !== counts[key]) throw new Error(`debt_readiness_mismatch:${key}`);
+      // O readyz conta só a dívida recente; a antiga vem à parte e as duas somam o total privado.
+      const aged = Number(snapshot.readiness.agedDeliveryDebt?.[key] || 0);
+      if (current.checks[key] !== counts[key] + aged) throw new Error(`debt_readiness_mismatch:${key}`);
     }
     if (baseline) regressions.push(...productionDebtRegressions(baseline, current));
     else if (options.bootstrapDebt !== true) throw new Error("debt_baseline_missing");

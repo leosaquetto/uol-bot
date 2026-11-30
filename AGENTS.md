@@ -63,6 +63,17 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - O mesmo vale para o **comentário** da oferta (`closeUnknownComment`): oferta comum com comentário incerto fecha sozinha. Fechar o comentário à mão (`/resolve-delivery` com `target:"comment","outcome":"closed"`) também reconhece o incidente `delivery-queue:<id>:comment`; antes não reconhecia e o `/readyz` ficou em 503 por 20 h (20/11), porque a recuperação espera um recibo de comentário que um comentário fechado nunca tem.
 - Ingresso continua em `delivery_unknown` e vai ao dono. Para fechar à mão: `POST /resolve-delivery {"id","target":"main","outcome":"closed","evidenceReference":"operator:<motivo>","expectedGeneration","expectedAttempt","expectedUnknownAt"}` (valores em `/decisions`, na `deliveryTimeline`).
 
+## Nada para o resto (decisão do dono, 30/11/2026)
+
+"Incerta ou esgotada não tem que parar: dispensa e segue com os outros." Um WhatsApp incerto deixou o `/readyz` em 503 de 25 a 30/11, e o monitor só avisa quando o estado muda, então falhas novas ficavam escondidas.
+
+- Dívida de entrega com mais de `OPS_DELIVERY_DEBT_GRACE_HOURS` (padrão 1 h) sai de `checks` no `/readyz` e aparece em `agedDeliveryDebt`; o incidente vira aviso. `/release-debt` continua com o total. Item sem data conta como novo.
+- WhatsApp esgotado ou incerto além do prazo vira `closed_unverified`: não é reenviado, sai da fila e gera um aviso para conferir o grupo.
+- Oferta com erro no processamento vai para o fim da fila e, após 10 tentativas, é dispensada com aviso. Erro de armazenamento ou cota não dispensa ninguém.
+- Falha na descoberta não segura a entrega do que já estava pronto, e a trava da varredura sempre é solta.
+- Não use `LIKE` com padrão montado a partir de dados: o SQLite do Durable Object recusa acima de 50 bytes. Use `instr`.
+- Todo laço sobre ofertas isola o erro de cada item, com teste que provoca a falha (`test-worker/stall-regressions.integration.test.js`).
+
 ## Testes de integração (vitest)
 
 - Ofertas com "teatro" no link ficam retidas 90 s para agrupamento. No teste, use `THEATER_GROUP_HOLD_SECONDS = "0"`.

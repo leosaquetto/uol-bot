@@ -11,7 +11,7 @@ const MAX_ORDINARY_ATTEMPTS = 15;
 const KINDS = new Set([
   "ticket-api", "ticket-api-contract", "ticket-api-expiry", "telegram-webhook",
   "failed-scans", "source-health", "delivery-slo", "ticket-delivery",
-  "delivery-queue", "instagram-monitor", "digest", "monitor",
+  "delivery-queue", "offer-dismissed", "whatsapp-dismissed", "instagram-monitor", "digest", "monitor",
 ]);
 const STATUSES = new Set(["pending", "reserved", "accepted", "uncertain", "permanent", "exhausted"]);
 const TERMINAL = new Set(["accepted", "uncertain", "permanent", "exhausted"]);
