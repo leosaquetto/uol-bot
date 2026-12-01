@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { startWhatsApp } from '../src/whatsapp.js';
+import { createWaVersion } from '../src/wa-version.js';
 import { createSender } from '../src/sender.js';
 import { createProcessor } from '../src/processor.js';
 import { openStore } from '../src/store.js';
@@ -57,6 +58,63 @@ test('sessão encerrada pelo WhatsApp não é insistida: exige o dono', async t 
   assert.equal(sockets.length, 1);
   assert.equal(wa.state(), 'reconnect_required');
   await wa.stop();
+});
+
+// Os timers do teste são falsos; deixa as promessas pendentes assentarem.
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('conecta com a versão atual do WhatsApp Web e relê depois de um 405', async t => {
+  const store = setup(t);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => mock.timers.reset());
+  const sockets = [], versions = []; let revision = 100, reads = 0;
+  const waVersion = createWaVersion({ logger: { log() {} },
+    fetchVersion: async () => { reads++; return { version: [2, 3000, revision], isLatest: true }; } });
+  const wa = startWhatsApp({ store, waVersion, logger: { log() {} },
+    socketFactory: options => { versions.push(options.version); sockets.push(socket()); return sockets.at(-1); } });
+  await settle();
+  assert.deepEqual(versions, [[2, 3000, 100]]);
+  drop(sockets.at(-1), 428); mock.timers.tick(61000); await settle();
+  assert.equal(reads, 1); // queda comum reaproveita a versão lida
+  revision = 200;
+  drop(sockets.at(-1), 405); mock.timers.tick(61000); await settle();
+  assert.deepEqual(versions.at(-1), [2, 3000, 200]);
+  assert.equal(sockets.length, 3);
+  await wa.stop();
+});
+
+test('leitura da versão que falha ou trava não impede a conexão', async t => {
+  const store = setup(t);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => mock.timers.reset());
+  const sockets = [], versions = []; let mode = 'hang';
+  const waVersion = createWaVersion({ logger: { log() {} }, fetchVersion: () => {
+    if (mode === 'hang') return new Promise(() => {});
+    if (mode === 'stale') return Promise.resolve({ version: [2, 3000, 1], isLatest: false });
+    return Promise.resolve({ version: [2, 3000, 300], isLatest: true });
+  } });
+  const wa = startWhatsApp({ store, waVersion, logger: { log() {} },
+    socketFactory: options => { versions.push(options.version); sockets.push(socket()); return sockets.at(-1); } });
+  await settle();
+  assert.equal(sockets.length, 0);
+  mock.timers.tick(10001); await settle();
+  assert.deepEqual(versions, [undefined]); // prazo estourado: versão do pacote
+  mode = 'ok'; drop(sockets.at(-1), 405); mock.timers.tick(61000); await settle();
+  assert.deepEqual(versions.at(-1), [2, 3000, 300]);
+  mode = 'stale'; drop(sockets.at(-1), 405); mock.timers.tick(61000); await settle();
+  assert.deepEqual(versions.at(-1), [2, 3000, 300]); // falha mantém a última lida
+  await wa.stop();
+});
+
+test('encerrar durante a leitura da versão não abre conexão', async t => {
+  const store = setup(t);
+  let release, opened = 0;
+  const wa = startWhatsApp({ store, logger: { log() {} },
+    waVersion: { resolve: () => new Promise(resolve => { release = resolve; }), invalidate() {} },
+    socketFactory: () => { opened++; return socket(); } });
+  await wa.stop();
+  release([2, 3000, 1]); await settle();
+  assert.equal(opened, 0);
 });
 
 test('envio que não termina libera a fila e fica incerto, sem reenvio', async t => {

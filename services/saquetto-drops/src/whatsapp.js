@@ -32,10 +32,11 @@ export function applyReceipt({store,messageId,jid,state,level,personalJids=[],on
 }
 
 export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '',
-  onPersonalMessageAccepted = () => {}, logger = console, socketFactory = makeWASocket }) {
+  onPersonalMessageAccepted = () => {}, logger = console, socketFactory = makeWASocket, waVersion }) {
   const auth = sqliteAuth(store);
   let socket, state = 'starting', stopped = false, timer, attempts = 0;
   let syncTimer, stableTimer, stuckTimer, detachSocket = () => {};
+  let generation = 0;
   let opened = false, pendingReceived = false;
   const ready = () => opened && pendingReceived && (auth.state.creds.accountSyncCounter || 0) > 0;
   const clearSocketTimers = () => {
@@ -62,8 +63,16 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
       connect();
     }, STUCK_MS);
     stuckTimer.unref();
+    const mine = ++generation;
+    if (!waVersion) return open();
+    // Uma leitura lenta não pode abrir um segundo socket por cima de uma tentativa mais nova.
+    const proceed = version => { if (!stopped && mine === generation) open(version); };
+    waVersion.resolve().then(proceed, () => proceed());
+  };
+  const open = version => {
     let current;
     try { current = socket = socketFactory({
+      ...(version ? { version } : {}),
       auth: auth.state, logger: silentLogger, markOnlineOnConnect: false,
       // Keep the limited initial sync enabled: Baileys needs LID mappings and
       // session metadata for a newly paired device. `shouldSyncHistoryMessage`
@@ -145,6 +154,7 @@ export function startWhatsApp({ store, onQr = () => {}, getPersonalJid = () => '
         clearSocketTimers();
         opened = false; pendingReceived = false; onQr(null);
         const code = lastDisconnect?.error?.output?.statusCode;
+        if (code === 405) waVersion?.invalidate();
         // Baileys also maps generic stream errors to badSession (500).
         // Retry with the saved auth state; never erase credentials automatically.
         const permanent = [DisconnectReason.loggedOut,

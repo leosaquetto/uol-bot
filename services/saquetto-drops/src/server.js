@@ -8,6 +8,7 @@ import { openStore } from './store.js';
 import { observeWebPush, decodePushEvent, validateRegistration } from './webpush.js';
 import { createProcessor } from './processor.js';
 import { startWhatsApp } from './whatsapp.js';
+import { createWaVersion } from './wa-version.js';
 import { createSender, prepareContent } from './sender.js';
 import { createManualApi, manualAuthorized, registerMacsendDestination, applySavedMacsendDestination } from './manual.js';
 import { createGatewayApi } from './gateway-api.js';
@@ -36,6 +37,7 @@ let qrAvailable = false, closing = false;
 const qrPath = join(data,'pairing-qr.private.txt');
 const whatsapp = process.env.DROPS_WHATSAPP === '1' ? startWhatsApp({
   store,
+  waVersion:createWaVersion(),
   getPersonalJid:()=>config.destinations['eu-mesmo']?.jid || '',
   onPersonalMessageAccepted:(text,jid,eventId)=>{
     try{saquettoosPush.enqueue({id:eventId,title:'Saquetto Drops',body:'Um novo conteúdo está disponível.'});}catch{console.warn(JSON.stringify({event:'saquettoos_push_enqueue_failed'}));}
