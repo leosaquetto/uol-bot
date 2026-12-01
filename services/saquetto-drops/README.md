@@ -187,6 +187,12 @@ Caddy for the manual Shortcut (see `MANUAL_API.md`). CDP has full browser
 access and must stay on loopback/SSH. Chrome keeps its sandbox enabled.
 `DROPS_WHATSAPP=1` starts pairing; QR material is written only to the private
 `pairing-qr.private.txt`, never logs. Enable only for an authorized WhatsApp session.
+Each connection uses the current WhatsApp Web revision, read from `web.whatsapp.com/sw.js`
+(10 s deadline, cached 6 h, read again after a `405`). The revision pinned by Baileys expires:
+on 2026-12-01 it made WhatsApp reject every connection with `405` before any QR. A failed
+read falls back to the last revision read, then to the pinned one; retries never stop.
+A stable connection makes no extra requests; while every attempt is refused, the reconnect
+pace caps it at about 300 reads a day.
 Logout, replaced-connection and multidevice-mismatch events stop reconnect attempts
 without deleting state. Generic errors, including Baileys' ambiguous `500`, retry
 with the same saved credentials: at most eight reconnects, exponential delay with
