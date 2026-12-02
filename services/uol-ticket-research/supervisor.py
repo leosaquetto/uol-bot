@@ -35,6 +35,9 @@ RECOVERY_MAX_GAP = 600
 PUSH_DOWN_SECONDS = 600
 # Samples further apart than this are not a continuous run (supervisor was not running).
 PUSH_SAMPLE_GAP_SECONDS = 900
+# UTC rollover grace: matches the Worker's 45-minute window after 00:00 UTC
+# while waiting for the first 15-minute Analytics collection of the new day.
+METRICS_ROLLOVER_GRACE_SECONDS = 45 * 60
 PUSH_REJECTION_KEYS = frozenset({
     'frames_rejected_' + reason for reason in
     ('type', 'size', 'json', 'shape', 'hello', 'ready', 'channel', 'version', 'data')
@@ -62,6 +65,30 @@ def instant(value):
 
 def iso(now):
     return dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def utc_day_bounds(now):
+    day_start = dt.datetime.fromtimestamp(now, dt.timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    midnight = day_start.timestamp()
+    day = day_start.date().isoformat()
+    previous_day = (day_start.date() - dt.timedelta(days=1)).isoformat()
+    return day, previous_day, midnight
+
+
+def metric_fresh(observed_at, observed_day, now, allow_rollover=False):
+    if observed_at is None:
+        return False
+    day, previous_day, midnight = utc_day_bounds(now)
+    if observed_day == day and -60 <= now - observed_at <= 1800:
+        return True
+    if not allow_rollover:
+        return False
+    since_midnight = now - midnight
+    return (observed_day == previous_day
+            and 0 <= since_midnight <= METRICS_ROLLOVER_GRACE_SECONDS
+            and observed_at <= midnight
+            and midnight - observed_at <= 1800)
 
 
 def private_json(path, maximum=1024 * 1024):
@@ -315,14 +342,13 @@ class Supervisor:
         elif 'pending' in progress:
             self.state.pop('backlogObservedAt', None)
         usage = sources.get('usage', {})
-        sample_at = instant((usage.get('lastSample') or {}).get('observedAt'))
-        day = dt.datetime.fromtimestamp(now, dt.timezone.utc).date().isoformat()
-        if now - started >= 1800 and (sample_at is None or sample_at > now + 60 or now - sample_at > 1800
-                or (usage.get('lastSample') or {}).get('day') != day):
+        sample = usage.get('lastSample') or {}
+        sample_at = instant(sample.get('observedAt'))
+        if now - started >= 1800 and not metric_fresh(sample_at, sample.get('day'), now, allow_rollover=True):
             add('metrics_stale', 'Cloudflare: métricas essenciais ausentes ou antigas; proteção conservadora permanece ativa.', True)
         published_at = instant(usage.get('lastPublishedAt'))
-        if now - started >= 1800 and (published_at is None or published_at > now + 60
-                or now - published_at > 1800 or iso(published_at)[:10] != day):
+        published_day = iso(published_at)[:10] if published_at is not None else None
+        if now - started >= 1800 and not metric_fresh(published_at, published_day, now, allow_rollover=True):
             add('metrics_unpublished', 'Cloudflare: Worker sem ingestão de métricas confirmada há mais de 30 minutos; amostra local não comprova recebimento.', True)
         if usage.get('lastOutcome') == 'failed':
             reason = usage.get('lastError')
@@ -405,13 +431,13 @@ class Supervisor:
             return progress['pending'] + progress.get('inFlight', 0) == 0 or (last is not None and -60 <= now - last <= 900)
         sample = usage.get('lastSample') or {}
         seen = instant(sample.get('observedAt'))
-        metrics_fresh = seen is not None and -60 <= now - seen <= 1800 and sample.get('day') == iso(now)[:10]
+        metrics_fresh = metric_fresh(seen, sample.get('day'), now, allow_rollover=False)
         if key == 'metrics_stale':
             return metrics_fresh
         if key == 'metrics_unpublished':
             published = instant(usage.get('lastPublishedAt'))
-            return (metrics_fresh and published is not None and -60 <= now - published <= 1800
-                    and iso(published)[:10] == iso(now)[:10])
+            published_day = iso(published)[:10] if published is not None else None
+            return metrics_fresh and metric_fresh(published, published_day, now, allow_rollover=False)
         if key == 'metrics_failed':
             return usage.get('lastOutcome') == 'published' and metrics_fresh
         if key == 'quota_deferred':

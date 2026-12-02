@@ -681,6 +681,60 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(result['diagnostics']['frames_received'], {'count': 3, 'lastEpoch': self.now})
         self.assertNotIn('private_fixture_value', json.dumps(result))
 
+    def test_metrics_utc_rollover_grace_bridges_first_45_minutes(self):
+        midnight = int(dt.datetime(2026, 12, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.supervisor.state['startedAt'] = iso(midnight - 7200)
+        sources = self.healthy()
+        sources['loop']['loopAliveAt'] = iso(midnight + 120)
+        sources['push']['observedEpoch'] = midnight + 120
+        sources['usage']['lastSample'] = {
+            'day': '2026-12-01',
+            'observedAt': iso(midnight - 720),
+        }
+        sources['usage']['lastPublishedAt'] = iso(midnight - 720)
+        issues = self.supervisor.evaluate(sources, midnight + 120)
+        self.assertNotIn('metrics_stale', issues)
+        self.assertNotIn('metrics_unpublished', issues)
+        # Still bridged at the exact 45-minute boundary.
+        sources['loop']['loopAliveAt'] = iso(midnight + 45 * 60)
+        sources['push']['observedEpoch'] = midnight + 45 * 60
+        issues_at_boundary = self.supervisor.evaluate(sources, midnight + 45 * 60)
+        self.assertNotIn('metrics_stale', issues_at_boundary)
+        self.assertNotIn('metrics_unpublished', issues_at_boundary)
+        # Past 45 minutes without a new-day sample, fail closed.
+        issues_late = self.supervisor.evaluate(sources, midnight + 45 * 60 + 1)
+        self.assertIn('metrics_stale', issues_late)
+        self.assertIn('metrics_unpublished', issues_late)
+
+    def test_metrics_utc_rollover_grace_rejects_stale_inconsistent_and_never_recovers(self):
+        midnight = int(dt.datetime(2026, 12, 2, 0, 0, tzinfo=dt.timezone.utc).timestamp())
+        self.supervisor.state['startedAt'] = iso(midnight - 7200)
+        # Stale before midnight (>30 min before 00:00 UTC) gets no rollover grace.
+        stale = self.healthy()
+        stale['usage']['lastSample'] = {'day': '2026-12-01', 'observedAt': iso(midnight - 2400)}
+        stale['usage']['lastPublishedAt'] = iso(midnight - 2400)
+        issues_stale = self.supervisor.evaluate(stale, midnight + 120)
+        self.assertIn('metrics_stale', issues_stale)
+        self.assertIn('metrics_unpublished', issues_stale)
+        # Sample claiming yesterday but observed after midnight gets no rollover grace.
+        inconsistent = self.healthy()
+        inconsistent['usage']['lastSample'] = {'day': '2026-12-01', 'observedAt': iso(midnight + 60)}
+        inconsistent['usage']['lastPublishedAt'] = iso(midnight - 600)
+        issues_inconsistent = self.supervisor.evaluate(inconsistent, midnight + 120)
+        self.assertIn('metrics_stale', issues_inconsistent)
+        self.assertNotIn('metrics_unpublished', issues_inconsistent)
+        # Previous-day sample during grace is not affirmative evidence of recovery.
+        grace = self.healthy()
+        grace['usage']['lastSample'] = {'day': '2026-12-01', 'observedAt': iso(midnight - 600)}
+        grace['usage']['lastPublishedAt'] = iso(midnight - 600)
+        self.assertFalse(self.supervisor.can_recover('metrics_stale', grace, midnight + 120))
+        self.assertFalse(self.supervisor.can_recover('metrics_unpublished', grace, midnight + 120))
+        # Genuine new-day fresh sample and publication do recover.
+        grace['usage']['lastSample'] = {'day': '2026-12-02', 'observedAt': iso(midnight + 100)}
+        grace['usage']['lastPublishedAt'] = iso(midnight + 100)
+        self.assertTrue(self.supervisor.can_recover('metrics_stale', grace, midnight + 120))
+        self.assertTrue(self.supervisor.can_recover('metrics_unpublished', grace, midnight + 120))
+
 
 if __name__ == '__main__':
     unittest.main()
