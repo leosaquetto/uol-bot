@@ -35,6 +35,9 @@ RECOVERY_MAX_GAP = 600
 PUSH_DOWN_SECONDS = 600
 # Samples further apart than this are not a continuous run (supervisor was not running).
 PUSH_SAMPLE_GAP_SECONDS = 900
+# Self-healing Cloudflare conditions (metrics sampling hiccup, optional work deferred by the
+# quota guard) only notify after this many continuous seconds; shorter blips recover by themselves.
+SUSTAINED_SECONDS = {'metrics_failed': 3600, 'quota_deferred': 7200}
 PUSH_REJECTION_KEYS = frozenset({
     'frames_rejected_' + reason for reason in
     ('type', 'size', 'json', 'shape', 'hello', 'ready', 'channel', 'version', 'data')
@@ -242,6 +245,23 @@ class Supervisor:
         self.state['pushDownLastSeen'] = iso(now)
         return since
 
+    def sustained_since(self, key, bad, now):
+        """Start of the current continuous run of bad samples for key; a good sample or a gap restarts it."""
+        runs = self.state.setdefault('badRuns', {})
+        if not bad:
+            runs.pop(key, None)
+            return None
+        run = runs.get(key) or {}
+        since, last = instant(run.get('since')), instant(run.get('lastSeen'))
+        if since is None or last is None or not 0 <= now - last <= PUSH_SAMPLE_GAP_SECONDS:
+            since = now
+        runs[key] = {'since': iso(since), 'lastSeen': iso(now)}
+        return since
+
+    def long_enough(self, key, bad, now):
+        since = self.sustained_since(key, bad, now)
+        return since is not None and now - since >= SUSTAINED_SECONDS[key]
+
     def evaluate(self, sources, now):
         issues = {}
         def add(key, message, critical=False):
@@ -324,12 +344,12 @@ class Supervisor:
         if now - started >= 1800 and (published_at is None or published_at > now + 60
                 or now - published_at > 1800 or iso(published_at)[:10] != day):
             add('metrics_unpublished', 'Cloudflare: Worker sem ingestão de métricas confirmada há mais de 30 minutos; amostra local não comprova recebimento.', True)
-        if usage.get('lastOutcome') == 'failed':
-            reason = usage.get('lastError')
-            if reason in ('analytics_unavailable', 'ingestion_unavailable', 'configuration_unavailable'):
-                add('metrics_failed', 'Cloudflare: observação ou publicação de métricas falhou; última amostra preservada.')
+        failed_now = (usage.get('lastOutcome') == 'failed' and usage.get('lastError') in
+                      ('analytics_unavailable', 'ingestion_unavailable', 'configuration_unavailable'))
+        if self.long_enough('metrics_failed', failed_now, now):
+            add('metrics_failed', 'Cloudflare: observação ou publicação de métricas falhou; última amostra preservada.')
         budget = usage.get('budgetState') or {}
-        if budget.get('optionalWorkDeferred'):
+        if self.long_enough('quota_deferred', bool(budget.get('optionalWorkDeferred')), now):
             add('quota_deferred', 'Cloudflare: pesquisas extras e enriquecimentos adiados; descoberta principal e entregas preservadas.', True)
         for dimension in budget.get('warnings') or []:
             if isinstance(dimension, str) and dimension in ('rowsWritten', 'rowsRead', 'duration',
