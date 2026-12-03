@@ -286,11 +286,28 @@ class SupervisorTests(unittest.TestCase):
         self.now += 600
         self.assertIn('push_connection', self.supervisor.evaluate(sources, self.now))
 
+    def test_short_metrics_failure_never_alerts_and_gap_restarts_the_run(self):
+        bad = self.healthy()
+        bad['usage'].update(lastOutcome='failed', lastError='analytics_unavailable')
+        self.assertNotIn('metrics_failed', self.supervisor.evaluate(bad, self.now))
+        self.now += 3500
+        self.assertNotIn('metrics_failed', self.supervisor.evaluate(bad, self.now))
+        # A sample gap longer than the continuity limit restarts the clock.
+        self.now += 3600
+        self.assertNotIn('metrics_failed', self.supervisor.evaluate(bad, self.now))
+        # A good sample also resets it.
+        self.supervisor.evaluate(self.healthy(), self.now + 60)
+        self.assertNotIn('metrics_failed', self.supervisor.state['badRuns'])
+
     def test_budget_capacity_and_unknown_storage(self):
         bad = self.healthy()
         bad['usage']['budgetState'] = {'optionalWorkDeferred': True,
                                       'warnings': ['rowsWritten', 'storageBytes']}
         bad['push']['payloadBytes'] = int(0.8 * 32 * 1024 * 1024) + 1
+        # Optional work deferred by the quota guard heals by itself: no notice before two continuous hours.
+        self.assertNotIn('quota_deferred', self.supervisor.evaluate(bad, self.now))
+        self.supervisor.state['badRuns']['quota_deferred'] = {
+            'since': iso(self.now - 7200), 'lastSeen': iso(self.now - 60)}
         issues = self.supervisor.evaluate(bad, self.now)
         self.assertIn('quota_deferred', issues)
         self.assertIn('quota:storageBytes', issues)
@@ -542,6 +559,8 @@ class SupervisorTests(unittest.TestCase):
     def test_recovery_requires_distinct_evidence_but_keeps_regular_checks_between_samples(self):
         bad = self.healthy()
         bad['usage'].update(lastOutcome='failed', lastError='analytics_unavailable')
+        self.supervisor.state.setdefault('badRuns', {})['metrics_failed'] = {
+            'since': iso(self.now - 3600), 'lastSeen': iso(self.now - 60)}
         self.supervisor.run_once(bad)
         self.now += 1
         sources = self.healthy()
