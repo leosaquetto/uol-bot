@@ -601,6 +601,10 @@ function rowToOffer(row) {
 
 const ENRICHMENT_MAX_FAILURES = 10;
 
+function offerRowTouchMinutes(env) {
+  return envNumber(env, "OFFER_ROW_LAST_SEEN_TOUCH_MINUTES", 60, 1, 1_440);
+}
+
 export class UolTelegramShadow extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -2929,7 +2933,7 @@ export class UolTelegramShadow extends DurableObject {
       run.error,
     );
     this.sqlExec(
-      "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 240)",
+      "DELETE FROM runs WHERE id <= (SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET 240)",
     );
   }
 
@@ -4003,13 +4007,11 @@ export class UolTelegramShadow extends DurableObject {
     newStatus,
     { availabilityIdentityKeys = null, restockIdentityKeys = null } = {},
   ) {
-    const lastSeenTouchMinutes = envNumber(
-      this.env,
-      "OFFER_LAST_SEEN_TOUCH_MINUTES",
-      15,
-      1,
-      1_440,
-    );
+    // offers.last_seen_at só alimenta a vitrine do catálogo e a espera de 7 dias
+    // para reaproveitar um ID; a frescura das fontes usa source_observations
+    // (OFFER_LAST_SEEN_TOUCH_MINUTES). Tocar cada oferta a cada 15 min custava
+    // ~100 linhas escritas por toque (09/12/2026).
+    const lastSeenTouchMinutes = offerRowTouchMinutes(this.env);
     const lastSeenTouchCutoff = new Date(
       Date.parse(nowIso) - lastSeenTouchMinutes * 60_000,
     ).toISOString();
@@ -4159,7 +4161,7 @@ export class UolTelegramShadow extends DurableObject {
           "UPDATE offers SET last_seen_at = ? WHERE id = ? AND last_seen_at < ?",
           nowIso,
           terminal.id,
-          nowIso,
+          lastSeenTouchCutoff,
         );
         if (reusable) {
           const cycle = nowIso.replace(/\D/g, "").slice(0, 12);
@@ -9146,13 +9148,7 @@ export class UolTelegramShadow extends DurableObject {
         1,
         1_440,
       ),
-      offerTouchMinutes: envNumber(
-        this.env,
-        "OFFER_LAST_SEEN_TOUCH_MINUTES",
-        15,
-        1,
-        1_440,
-      ),
+      offerTouchMinutes: offerRowTouchMinutes(this.env),
       apiCards: Math.max(
         Number(api.lastOffersSeen || 0),
         Number(api.lastSuccessfulOffersSeen || 0),
@@ -9641,7 +9637,7 @@ export class UolTelegramShadow extends DurableObject {
       maintenanceIntervalSeconds,
       htmlIntervalSeconds,
       observationTouchMinutes,
-      offerTouchMinutes: observationTouchMinutes,
+      offerTouchMinutes: offerRowTouchMinutes(this.env),
       apiCards: Math.max(
         Number(apiSnapshot.lastOffersSeen || 0),
         Number(apiSnapshot.lastSuccessfulOffersSeen || 0),
