@@ -1255,7 +1255,7 @@ describe("UOL Worker no runtime Cloudflare", () => {
       expect(state.storage.sql.exec(
         "SELECT last_seen_at FROM offers WHERE id = ?",
         card.id,
-      ).one().last_seen_at).toBe("2026-09-03T14:41:00.000Z");
+      ).one().last_seen_at).toBe("2026-09-03T14:40:00.000Z"); // toque a cada 60 min (OFFER_ROW_LAST_SEEN_TOUCH_MINUTES)
     });
   });
 
@@ -2738,7 +2738,7 @@ describe("UOL Worker no runtime Cloudflare", () => {
           withinFreeTier: false,
           components: {
             sourceObservations: 170 * 96,
-            offerTouches: 170 * 96,
+            offerTouches: 170 * 24, // toque das ofertas a cada 60 min
           },
         },
       });
