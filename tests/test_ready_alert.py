@@ -11,6 +11,7 @@ spec = importlib.util.spec_from_file_location("ready_alert", PATH)
 monitor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(monitor)
 
+REAL_FETCH = monitor.fetch_sources
 RELEASE = ["dead_letters", "unknown_deliveries", "version_mismatch"]
 
 
@@ -22,7 +23,10 @@ class ReadyAlertTest(unittest.TestCase):
         patches = [
             mock.patch.object(monitor, "STATE_FILE", os.path.join(self.folder.name, "state.json")),
             mock.patch.object(monitor, "notify", lambda _id, title, body: self.sent.append((title, body))),
+            mock.patch.object(monitor, "HISTORY_FILE", os.path.join(self.folder.name, "history.jsonl")),
+            mock.patch.object(monitor, "fetch_sources", lambda: self.sources),
         ]
+        self.sources = None
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -95,6 +99,56 @@ class ReadyAlertTest(unittest.TestCase):
     def test_pending_items_without_release_alert_at_once(self):
         self.run_at(0, "degraded", ["dead_letters"])
         self.assertEqual(len(self.sent), 1)
+
+    def history(self):
+        try:
+            with open(monitor.HISTORY_FILE) as handle:
+                return [json.loads(line) for line in handle]
+        except FileNotFoundError:
+            return []
+
+    def test_unhealthy_runs_keep_the_cause_and_alert_names_it(self):
+        self.sources = {"api": {"lastError": "uol_api_http_503", "lastElapsedMs": 10000},
+                        "ticketListing": {"lastError": "uol_http_500", "lastElapsedMs": 1200, "failureStreak": 4}}
+        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("API: uol_api_http_503", self.sent[0][1])
+        self.assertIn("página de ingressos: uol_http_500", self.sent[0][1])
+        self.assertIn("4 falhas seguidas", self.sent[0][1])
+        self.run_at(5, "outage", ["critical_incidents", "scan_stale"])
+        self.sources = None
+        self.run_at(10, "healthy", [])
+        records = self.history()
+        self.assertEqual([r["state"] for r in records], ["outage", "outage", "healthy"])
+        self.assertEqual(records[0]["sources"]["ticketListing"]["lastError"], "uol_http_500")
+        self.assertIsNone(records[2]["sources"])
+
+    def test_healthy_runs_write_no_history_and_missing_sources_do_not_break_alert(self):
+        self.run_at(0, "healthy", [])
+        self.run_at(5, "healthy", [])
+        self.assertEqual(self.history(), [])
+        self.run_at(10, "degraded", ["dead_letters"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("Fontes:", self.sent[0][1])
+
+    def test_fetch_sources_keeps_only_short_codes_and_reads_503_bodies(self):
+        import io, urllib.error
+        body = json.dumps({"sources": {"api": {"lastError": "uol_http_500", "lastElapsedMs": 5, "secret": "x", "lastSuccessAt": "y" * 200},
+                                       "other": {"lastError": "no"}}}).encode()
+        error = urllib.error.HTTPError(monitor.READY_URL, 503, "x", {}, io.BytesIO(body))
+        with mock.patch.object(monitor.urllib.request, "urlopen", side_effect=error):
+            result = REAL_FETCH()
+        self.assertEqual(result, {"api": {"lastError": "uol_http_500", "lastElapsedMs": 5}})
+        with mock.patch.object(monitor.urllib.request, "urlopen", side_effect=OSError("down")):
+            self.assertIsNone(REAL_FETCH())
+
+    def test_history_is_bounded(self):
+        with mock.patch.object(monitor, "HISTORY_MAX_BYTES", 2000), mock.patch.object(monitor, "HISTORY_KEEP_LINES", 5):
+            for number in range(100):
+                monitor.record_history({"n": number, "pad": "x" * 50})
+        records = self.history()
+        self.assertLessEqual(len(records), 40)
+        self.assertEqual(records[-1]["n"], 99)
 
 
 if __name__ == "__main__":

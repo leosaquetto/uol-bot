@@ -5,11 +5,15 @@ Runs the repository's monitor-ready.mjs without a GitHub token (no issue updates
 change, sends one notice through the ntfy -> saquettoOS bridge (NotificationEnvelope JSON). A healthy first run is
 silent; a later return to healthy sends a recovery notice. Light by design: one node process every 5 minutes.
 """
-import hashlib, json, os, subprocess, sys, time, urllib.request
+import datetime, hashlib, json, os, subprocess, sys, time, urllib.error, urllib.request
 
 APP = os.environ.get('APP_DIR', '/opt/uol-ready-monitor')
 NTFY_CONFIG = os.environ.get('NTFY_CONFIG', '/etc/uol-ready-monitor/ntfy.json')
 STATE_FILE = os.environ.get('STATE_FILE', '/var/lib/uol-ready-monitor/state.json')
+READY_URL = os.environ.get('READY_URL', 'https://uol-telegram-shadow-pilot.leosaquetto.workers.dev/readyz')
+HISTORY_FILE = os.environ.get('HISTORY_FILE', os.path.join(os.path.dirname(STATE_FILE), 'history.jsonl'))
+HISTORY_MAX_BYTES = 1_000_000
+HISTORY_KEEP_LINES = 1500
 # Reasons that are the Worker protecting the free tier on purpose, with readyz still 200: the
 # Oracle quota observer defers optional maintenance when the day's forecast passes 85%
 # (17/11 09:30-10:50 BRT). Alone they only alert if they last longer than SOFT_GRACE_SECONDS.
@@ -48,6 +52,59 @@ def notify(identifier, title, body):
         raise RuntimeError('ntfy did not confirm the message')
 
 
+def fetch_sources():
+    """Why each Clube source failed, from the public /readyz (short codes only, no credential). Best effort."""
+    try:
+        request = urllib.request.Request(READY_URL, headers={'Accept': 'application/json', 'Cache-Control': 'no-cache',
+                                                             'User-Agent': 'uol-ready-monitor/1.0'})
+        try:
+            with urllib.request.urlopen(request, timeout=15) as response:
+                body = response.read(262144)
+        except urllib.error.HTTPError as error:  # readyz answers 503 while degraded; the body is what we want
+            body = error.read(262144)
+        sources = json.loads(body).get('sources')
+    except Exception:
+        return None
+    if not isinstance(sources, dict):
+        return None
+    clean = {}
+    for name in ('api', 'ticketListing'):
+        item = sources.get(name)
+        if isinstance(item, dict):
+            clean[name] = {key: item[key] for key in ('lastError', 'lastSuccessAt', 'lastElapsedMs', 'failureStreak')
+                           if key in item and isinstance(item[key], (str, int, float)) and len(str(item[key])) <= 64}
+    return clean or None
+
+
+def describe_sources(sources):
+    if not sources:
+        return ''
+    def one(label, item):
+        if not item:
+            return ''
+        error = item.get('lastError') or 'sem erro'
+        extra = f", {item['failureStreak']} falhas seguidas" if item.get('failureStreak') else ''
+        return f"{label}: {error} ({item.get('lastElapsedMs', 0)} ms{extra})"
+    parts = [part for part in (one('API', sources.get('api')), one('página de ingressos', sources.get('ticketListing'))) if part]
+    return ('\nFontes: ' + '; '.join(parts)) if parts else ''
+
+
+def record_history(entry):
+    """One JSON line per unhealthy run, so the cause of an episode survives it. Bounded; never raises."""
+    try:
+        os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
+        with open(HISTORY_FILE, 'a') as handle:
+            handle.write(json.dumps(entry, ensure_ascii=False, separators=(',', ':')) + '\n')
+        if os.path.getsize(HISTORY_FILE) > HISTORY_MAX_BYTES:
+            with open(HISTORY_FILE) as handle:
+                lines = handle.readlines()[-HISTORY_KEEP_LINES:]
+            with open(HISTORY_FILE + '.tmp', 'w') as handle:
+                handle.writelines(lines)
+            os.replace(HISTORY_FILE + '.tmp', HISTORY_FILE)
+    except Exception as error:
+        print(f'uol-ready-monitor history failed: {type(error).__name__}', file=sys.stderr)
+
+
 def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')}
     run = subprocess.run(['node', 'scripts/monitor-ready.mjs'], cwd=APP, env=env, capture_output=True, text=True, timeout=120)
@@ -58,6 +115,17 @@ def main():
     state, reasons = result.get('state', 'unknown'), sorted(set(result.get('reasons') or []))
     signature = hashlib.sha256(json.dumps({'state': state, 'reasons': reasons}).encode()).hexdigest()[:16]
     print(json.dumps({'state': state, 'reasons': reasons, 'signature': signature}))
+    previous_state = None
+    try:
+        with open(STATE_FILE) as handle:
+            previous_state = json.load(handle).get('state')
+    except (OSError, ValueError, AttributeError):
+        pass
+    sources = fetch_sources() if state != 'healthy' else None
+    if state != 'healthy' or previous_state not in (None, 'healthy'):
+        record_history({'at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                        'state': state, 'reasons': reasons, 'sources': sources,
+                        'readinessStatus': (result.get('snapshot') or {}).get('readinessStatus')})
     try:
         with open(STATE_FILE) as handle:
             previous = json.load(handle)
@@ -93,7 +161,8 @@ def main():
     else:
         snap = result.get('snapshot') or {}
         body = (f"Estado: {state}\nMotivos: {', '.join(reasons) or '-'}\n"
-                f"Worker readyz HTTP {snap.get('readinessStatus')}, livez HTTP {snap.get('livenessStatus')}." + reasons_note)
+                f"Worker readyz HTTP {snap.get('readinessStatus')}, livez HTTP {snap.get('livenessStatus')}." + reasons_note
+                + describe_sources(sources))
         notify(f'uol-ready-{signature}-{os.urandom(4).hex()}', f'UOL: {state}', body)
     save({'state': state, 'signature': signature})
 
