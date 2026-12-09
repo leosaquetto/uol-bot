@@ -2608,6 +2608,15 @@ describe("UOL Worker no runtime Cloudflare", () => {
         secondaryPending: 0,
       },
     });
+    // Public and credential-free: only short error codes and timings per source.
+    expect(readiness.sources).toEqual({
+      api: { lastError: expect.any(String), lastSuccessAt: expect.any(String), lastElapsedMs: expect.any(Number) },
+      ticketListing: {
+        lastError: expect.any(String), lastSuccessAt: expect.any(String),
+        lastElapsedMs: expect.any(Number), failureStreak: expect.any(Number),
+      },
+    });
+    expect(readiness.sources.api.lastError).toMatch(/^[a-z0-9_]{0,60}$/);
 
     const healthResponse = await exports.default.fetch("https://worker.test/health");
     expect(healthResponse.status).toBe(503);

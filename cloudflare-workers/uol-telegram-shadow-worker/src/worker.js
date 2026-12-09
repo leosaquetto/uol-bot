@@ -1,5 +1,6 @@
 import {createSaquettoOSPush} from '../../../services/saquetto-drops/src/saquettoos-push.mjs';
 import { DurableObject } from "cloudflare:workers";
+import { publicSourceHealth } from "./public-source-health.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { InstagramWakeQueue, authenticateWake, WAKE_BODY_LIMIT } from "./instagram-wake.js";
 import { HunterIntakeQueue, HUNTER_METADATA_KEY,
@@ -9699,6 +9700,12 @@ export class UolTelegramShadow extends DurableObject {
       storageReadBudget,
       storageWriteBudget,
       lastScanAt: Number.isFinite(lastScanAt) ? new Date(lastScanAt).toISOString() : "",
+      sources: {
+        api: publicSourceHealth(this.runtimeSnapshot("api")),
+        ticketListing: publicSourceHealth(this.runtimeSnapshot("ticket_listing"), {
+          failureStreak: Math.max(0, Math.floor(Number(this.runtimeSnapshot("ticket_listing")?.failureStreak) || 0)),
+        }),
+      },
       checkedAt: new Date(now).toISOString(),
     };
     this.readinessCache = { cachedAt: now, value: result };
