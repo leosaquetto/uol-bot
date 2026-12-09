@@ -368,6 +368,16 @@ class MonitorTests(unittest.TestCase):
         self.m.record(self.result());self.m.publish_health(report)
         self.assertEqual(len(sent),3)
 
+    def test_suspended_account_keeps_short_backoff_and_publishes_known_reason(self):
+        sent=[]
+        suspended=self.result();suspended.update(status='auth_required',reason='account_suspended',stories=[])
+        self.m.record(suspended);self.m.publish_health(lambda c,p:sent.append(p) or True)
+        self.assertEqual(sent[-1]['reason'],'http_auth_required')
+        self.assertLessEqual(self.m.state['retryNotBefore']-self.now,3600)
+        login=self.result();login.update(status='auth_required',reason='http_auth_required',stories=[])
+        self.m.record(login)
+        self.assertEqual(self.m.state['retryNotBefore']-self.now,21600)
+
     def test_local_session_validation_preserves_old_collection_and_never_requests_instagram(self):
         self.m.config['pushMode'] = 'push_only'
         old_result = {'status': 'auth_required', 'reason': 'invalid_session_file', 'requests': 0}

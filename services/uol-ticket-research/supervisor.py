@@ -311,7 +311,11 @@ class Supervisor:
         if settlement.get('status') == 'unresolved' or new_exhaustion:
             add('push_settlement', 'Instagram push: tentativas do sinal terminaram sem confirmar o Story esperado. Nenhum polling foi reativado.')
         if status.get('sourceStatus') == 'auth_required':
-            add('instagram_auth', 'Instagram: sessão exige autenticação. Backoff preservado.', True)
+            if (status.get('lastResult') or {}).get('reason') == 'account_suspended':
+                add('instagram_auth', 'Instagram: a conta que lê os Stories foi suspensa. Nenhum Story é lido até você '
+                    'abrir a conta e resolver; confira os Stories à mão.', True)
+            else:
+                add('instagram_auth', 'Instagram: sessão exige autenticação. Backoff preservado.', True)
         last_success = instant(status.get('lastSuccessAt'))
         if (status.get('sourceStatus') not in ('found', 'empty', 'starting', 'budget_wait', 'auth_required')
                 and status.get('failures', 0) >= 3

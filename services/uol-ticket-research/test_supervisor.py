@@ -69,6 +69,15 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
         self.assertIn('RECUPERADO', self.sent[-1]['message'])
 
+    def test_suspended_account_gets_a_specific_critical_alert(self):
+        bad = self.healthy()
+        bad['status']['sourceStatus'] = 'auth_required'
+        bad['status']['lastResult'] = {'status': 'auth_required', 'reason': 'account_suspended'}
+        self.supervisor.run_once(bad)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('suspensa', self.sent[0]['message'])
+        self.assertTrue(self.sent[0]['critical'])
+
     def test_service_requires_two_consecutive_failures(self):
         bad = self.healthy()
         bad['units'][SERVICES[0]] = 'inactive'

@@ -380,7 +380,15 @@ def _allowed_redirect(location, base):
 def _auth_location(location):
     try:
         return urllib.parse.urlsplit(location or "").path.startswith(
-            ("/accounts/login", "/challenge", "/auth_platform", "/checkpoint"))
+            ("/accounts/login", "/challenge", "/auth_platform", "/checkpoint", "/accounts/suspended"))
+    except (TypeError, ValueError):
+        return False
+
+
+def _suspended_location(location):
+    """The account that reads the Stories was suspended (seen 07/12/2026: 302 to /accounts/suspended/)."""
+    try:
+        return urllib.parse.urlsplit(location or "").path.startswith("/accounts/suspended")
     except (TypeError, ValueError):
         return False
 
@@ -520,7 +528,9 @@ class InstagramClient:
                                       retryAfterSeconds=_retry_after_seconds(response.headers.get("Retry-After")))
                         break
                     if status in (401, 403) or (status in REDIRECT_CODES and _auth_location(location)):
-                        result.update(status="auth_required", reason="http_auth_required")
+                        suspended = status in REDIRECT_CODES and _suspended_location(location)
+                        result.update(status="auth_required",
+                                      reason="account_suspended" if suspended else "http_auth_required")
                         break
                     if status in REDIRECT_CODES:
                         redirect = _allowed_redirect(location, target)
