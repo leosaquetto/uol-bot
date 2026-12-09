@@ -710,5 +710,100 @@ class SupervisorTests(unittest.TestCase):
         self.assertNotIn('private_fixture_value', json.dumps(result))
 
 
+    def story_item(self, beeper, story='4048585856841455228', first=None):
+        confirmed = {'status': 'confirmed', 'error': ''}
+        return {'storyId': story, 'slug': 'qc5-2-ingressos-10-12-vibra-so-paulo-sp',
+                'firstSeenEpoch': self.now if first is None else first,
+                'targets': {'main': confirmed, 'canal2': confirmed, 'discord': confirmed, 'beeper': beeper}}
+
+    def test_refused_destination_is_named_once_and_is_not_a_backlog(self):
+        sources = self.healthy()
+        start = self.now
+        sources['status']['outboxProgress'] = {'pending': 1, 'lastProgressAt': iso(start),
+            'items': [self.story_item({'status': 'held', 'error': 'upstream_http_400'}, first=start)]}
+        self.supervisor.run_once(sources)
+        self.now += 3600
+        sources['loop']['loopAliveAt'] = iso(self.now)
+        issues = self.supervisor.evaluate(sources, self.now)
+        self.assertNotIn('delivery_backlog', issues)
+        refused = issues['delivery_refused:4048585856841455228']
+        self.assertTrue(refused['critical'])
+        self.assertEqual(refused['message'],
+            'Stories: WhatsApp recusou o Story qc5-2-ingressos-10-12-vibra-so-paulo-sp (HTTP 400) e o Worker não '
+            'tenta de novo. Já saiu no Telegram, Canal 2 e Discord. Conferir o serviço desse destino na Oracle.')
+        self.supervisor.run_once(sources)
+        self.assertEqual(sum('recusou' in packet['message'] for packet in self.sent), 1)
+        self.assertFalse(any('parado' in packet['message'] for packet in self.sent))
+
+    def test_refused_story_closes_only_after_it_leaves_the_export(self):
+        sources = self.healthy()
+        sources['status']['outboxProgress'] = {'pending': 1, 'lastProgressAt': iso(self.now),
+            'items': [self.story_item({'status': 'held', 'error': 'retry_limit_reached'})]}
+        self.supervisor.run_once(sources)
+        self.assertIn('tentativas esgotadas', self.sent[0]['message'])
+        sources['status']['outboxProgress'] = {'pending': 0}
+        self.recover(sources)
+        self.assertTrue(self.supervisor.state['incidents']['delivery_refused:4048585856841455228']['active'])
+        sources['status']['outboxProgress'] = {'pending': 0, 'items': []}
+        self.recover(sources)
+        self.assertFalse(self.supervisor.state['incidents']['delivery_refused:4048585856841455228']['active'])
+        self.assertIn('ENCERRADO: o Story recusado saiu da fila', self.sent[-1]['message'])
+
+    def test_waiting_destination_is_named_in_the_backlog_alert(self):
+        sources = self.healthy()
+        sources['status']['outboxProgress'] = {'pending': 1, 'lastProgressAt': iso(self.now - 3600),
+            'items': [self.story_item({'status': 'failed_safe', 'error': 'network_error'}, first=self.now - 3600)]}
+        issue = self.supervisor.evaluate(sources, self.now)['delivery_backlog']
+        self.assertIn('qc5-2-ingressos-10-12-vibra-so-paulo-sp', issue['message'])
+        self.assertIn('no WhatsApp', issue['message'])
+        # Rows past the exported bound are still counted as waiting.
+        sources['status']['outboxProgress']['items'] = []
+        sources['status']['outboxProgress']['oldestPendingEpoch'] = self.now - 3600
+        self.assertIn('delivery_backlog', self.supervisor.evaluate(sources, self.now))
+
+    def test_installed_code_drift_is_reported_after_a_day_and_resolves(self):
+        installed = self.root / 'installed'
+        installed.mkdir()
+        (installed / 'gateway.js').write_text('old')
+        (installed / 'test_gateway.js').write_text('ignored')
+        import supervisor as module
+        main = {'gateway.js': module.git_blob_sha(installed / 'gateway.js')}
+        (installed / 'gateway.js').write_text('older')
+        fetches = []
+        fetch = lambda repo: fetches.append(repo) or dict(main)
+        sources = (str(installed), 'services/x/src'),
+        self.supervisor.update_drift(self.now, fetch, sources)
+        self.assertEqual(list(self.supervisor.state['codeDrift']['files']), ['services/x/src/gateway.js'])
+        self.assertNotIn('code_drift', self.supervisor.evaluate(self.healthy(), self.now))
+        self.supervisor.update_drift(self.now + 600, fetch, sources)
+        self.assertEqual(len(fetches), 1)  # One comparison a day.
+        self.now += 86400
+        self.supervisor.update_drift(self.now, fetch, sources)
+        issue = self.supervisor.evaluate(self.healthy(), self.now)['code_drift']
+        self.assertIn('gateway.js', issue['message'])
+        self.assertFalse(issue['critical'])
+        self.supervisor.run_once(self.healthy())
+        (installed / 'gateway.js').write_text('old')
+        self.now += 86400
+        self.supervisor.update_drift(self.now, fetch, sources)
+        self.supervisor.run_once(self.healthy())
+        self.assertIn('RESOLVIDO', self.sent[-1]['message'])
+
+    def test_drift_fetch_failure_retries_hourly_and_warns_after_three_days(self):
+        calls = []
+        def broken(repo):
+            calls.append(repo)
+            raise OSError('offline')
+        sources = (str(self.root), 'services/x'),
+        self.supervisor.update_drift(self.now, broken, sources)
+        self.supervisor.update_drift(self.now + 600, broken, sources)
+        self.assertEqual(len(calls), 1)
+        self.supervisor.update_drift(self.now + 3600, broken, sources)
+        self.assertEqual(len(calls), 2)
+        self.now += 3 * 86400
+        self.assertIn('code_drift_unchecked', self.supervisor.evaluate(self.healthy(), self.now))
+        self.supervisor.update_drift(self.now, lambda repo: {}, sources)
+        self.assertNotIn('code_drift_unchecked', self.supervisor.evaluate(self.healthy(), self.now))
+
 if __name__ == '__main__':
     unittest.main()

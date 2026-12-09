@@ -63,6 +63,33 @@ def epoch(value):
     return dt.datetime.fromisoformat(value).timestamp()
 
 
+OUTBOX_PROGRESS_ITEMS = 10
+STORY_TARGETS = ('main', 'canal2', 'discord', 'beeper')
+
+
+def outbox_item(story_id, payload_text, receipt_text, first_seen):
+    """Bounded per-destination summary of one undelivered Story, with fixed fields only."""
+    try:
+        link = ticket_link(json.loads(payload_text).get('link', ''))
+    except (ValueError, TypeError, AttributeError):
+        link = ''
+    try:
+        receipt = json.loads(receipt_text or '{}')
+    except (ValueError, TypeError):
+        receipt = {}
+    targets = receipt.get('targets') if isinstance(receipt, dict) else None
+    summary = {}
+    for name in STORY_TARGETS:
+        target = targets.get(name) if isinstance(targets, dict) else None
+        if not isinstance(target, dict):
+            continue
+        status, error = str(target.get('status') or ''), str(target.get('error') or '')
+        summary[name] = {'status': status if re.fullmatch(r'[a-z_]{1,32}', status) else 'unknown',
+                         'error': error if re.fullmatch(r'[a-z0-9_]{1,48}', error) else ''}
+    return {'storyId': str(story_id)[:40], 'slug': link.rsplit('/', 1)[-1][:80] if link else '',
+            'firstSeenEpoch': first_seen, 'targets': summary}
+
+
 def private_config(path):
     fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
     with os.fdopen(fd) as f:
@@ -262,22 +289,30 @@ class Monitor:
         return True
 
     def update_outbox_progress(self):
-        rows = self.db.execute("SELECT story_id,payload,due FROM outbox WHERE status NOT IN ('delivered','expired','unknown')").fetchall()
-        oldest = []
-        for story_id, text, due in rows:
+        rows = self.db.execute("SELECT story_id,payload,due,receipt FROM outbox WHERE status NOT IN ('delivered','expired','unknown')").fetchall()
+        oldest, items = [], []
+        for story_id, text, due, receipt in rows:
+            first = None
             coverage = self.db.execute('SELECT value FROM story_coverage WHERE story_id=?', (story_id,)).fetchone()
             if coverage:
-                oldest.append(json.loads(coverage[0])['firstSeenEpoch'])
+                first = json.loads(coverage[0])['firstSeenEpoch']
             else:
                 try:
-                    oldest.append(epoch(json.loads(text)['publishedAt']))
+                    first = epoch(json.loads(text)['publishedAt'])
                 except (KeyError, ValueError, TypeError):
                     pass
+            if first is not None:
+                oldest.append(first)
+            items.append(outbox_item(story_id, text, receipt, first))
+        items.sort(key=lambda item: item['firstSeenEpoch'] if item['firstSeenEpoch'] is not None else float('inf'))
         self.state['outboxProgress'] = {'pending': len(rows),
             'oldestPendingEpoch': min(oldest) if oldest else None,
             'oldestPendingAt': clock_timestamp(min(oldest)) if oldest else None,
             'lastProgressAt': self.state.get('lastOutboxProgressAt'),
-            'nextRetryAt': clock_timestamp(min(row[2] for row in rows)) if rows else None}
+            'nextRetryAt': clock_timestamp(min(row[2] for row in rows)) if rows else None,
+            # Per-destination state lets the supervisor say what is stuck and tell a
+            # refusal the Worker will not retry from an ordinary wait.
+            'items': items[:OUTBOX_PROGRESS_ITEMS]}
 
     def update_receiver(self, now):
         push = self.push.snapshot(now) if self.config.get('pushMode', 'poll') != 'poll' else {

@@ -53,6 +53,13 @@ O Oracle baixa a foto uma vez, sem enviar cookies ao CDN, e encaminha os bytes a
 
 Forwards automáticos de Stories no grupo de comentários do Telegram são separados das ofertas normais. Isso impede que o Story confirme uma oferta ambígua ou receba edição de esgotamento/comentários destinados à oferta original.
 
+## Avisos de entrega do supervisor (09/12/2026)
+
+- O monitor exporta em `outboxProgress.items` (até 10 Stories) o estado de cada destino: Telegram (`main`), Canal 2, Discord e WhatsApp (`beeper`), só com status e código de erro.
+- **Destino recusado** (`held` com `upstream_http_*` ou `retry_limit_reached`, que o Worker não tenta de novo): um aviso crítico por Story, com o destino, o motivo e onde já saiu. Fecha com `ENCERRADO` quando o Story sai da fila (entregue ou expirado). Esse Story não conta mais como pendente.
+- **Destino esperando** há mais de 15 min sem progresso: o aviso `delivery_backlog` diz o Story e o destino.
+- **Código instalado × `main`:** uma vez por dia o supervisor compara, pelo SHA do blob, os `.py`/`.js` de `/opt/uol-instagram-monitor`, `/opt/beeper-preview-gateway/src` e `/opt/saquetto-drops/src` com o `main` público (3 GETs sem credencial em `api.github.com`). Diferença com mais de 1 dia vira aviso comum; falha na consulta tenta de novo a cada hora e avisa depois de 3 dias sem comparar. Origem: o uol-bot#171 ficou 12 dias sem instalação e os Stories com código "q…" não foram ao WhatsApp.
+
 ## Limites, sessão e recuperação
 
 - Uma coleta de cada vez; até dois GETs Instagram por ciclo e 1.440 reservados em uma janela móvel de 24 horas. A reserva é persistida antes da rede e sobrevive a crash/reinício. Até vinte novos avisos de Story por dia no Worker, com cinquenta registros recentes.
