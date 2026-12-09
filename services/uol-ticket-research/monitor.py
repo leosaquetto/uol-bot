@@ -649,7 +649,9 @@ class Monitor:
         else:
             s['coverageWindowHasGap'] = True
             s['failures'] += 1
-            if result['status'] == 'auth_required' or result.get('reason') == 'session_write_failed':
+            # A suspended account is usually fixed by the owner within hours: keep the normal (at most 1 h) backoff.
+            if ((result['status'] == 'auth_required' and result.get('reason') != 'account_suspended')
+                    or result.get('reason') == 'session_write_failed'):
                 delay = 6*3600
             elif result['status'] == 'rate_limited':
                 minimum = 21600 if 'pollIntervalSeconds' in self.config or self.config.get('collectionBackend') == 'json' else 3600
@@ -753,6 +755,7 @@ class Monitor:
             'invalid_clock': 'transport_error', 'malformed_json': 'malformed_story_payload',
             'non_json_response': 'no_validated_story_structure',
             'unexpected_response_url': 'http_auth_required' if status == 'auth_required' else 'redirect_not_allowed',
+            'account_suspended': 'http_auth_required',
             'profile_identity_mismatch': 'malformed_story_payload',
             'owner_mismatch': 'malformed_story_payload'}.get(payload['reason'], payload['reason'])
         # Current Worker accepts and ignores additive fields; its public contract stays intact.
