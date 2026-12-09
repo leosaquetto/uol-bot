@@ -29,6 +29,10 @@ SOFT_GRACE = {
     'version_mismatch': int(os.environ.get('VERSION_GRACE_SECONDS', str(15 * 60))),
 }
 SOFT_REASONS = set(SOFT_GRACE)
+# The Worker closes a source incident only after >= 5 min stable and two checks (5 min apart, on purpose: it stops
+# flapping), so after the Clube answers again readyz keeps 'critical_incidents' for ~10-16 min (09/12: 14:58-15:29 UTC).
+# When both sources already read fine, that tail is not news: it only alerts if it outlasts this grace.
+RECOVERY_GRACE_SECONDS = int(os.environ.get('RECOVERY_GRACE_SECONDS', str(20 * 60)))
 # While a release propagates, readyz still answers from the previous version, so its pending items travel with
 # version_mismatch (30/11 01:35 BRT: a false "UOL: outage"). Anything about the Worker itself still alerts at once.
 OLD_VERSION_REASONS = {'critical_incidents', 'dead_letters', 'unknown_deliveries', 'blocked_configuration',
@@ -89,6 +93,25 @@ def describe_sources(sources):
     return ('\nFontes: ' + '; '.join(parts)) if parts else ''
 
 
+def sources_failing(sources):
+    """True/False when the public readyz says the Clube sources fail; None when unknown (older Worker)."""
+    if not sources:
+        return None
+    items = [item for item in (sources.get('api'), sources.get('ticketListing')) if item]
+    if not items:
+        return None
+    return any(item.get('lastError') or item.get('failureStreak') for item in items)
+
+
+def clube_summary(sources):
+    parts = []
+    for label, key in (('API', 'api'), ('página de ingressos', 'ticketListing')):
+        item = (sources or {}).get(key)
+        if item:
+            parts.append(f"{label}: {item.get('lastError') or 'ok'}")
+    return '; '.join(parts)
+
+
 def record_history(entry):
     """One JSON line per unhealthy run, so the cause of an episode survives it. Bounded; never raises."""
     try:
@@ -132,9 +155,11 @@ def main():
     except (FileNotFoundError, ValueError):
         previous = None
     releasing = 'version_mismatch' in reasons and set(reasons) <= OLD_VERSION_REASONS
-    soft = state != 'healthy' and bool(reasons) and (releasing or set(reasons) <= SOFT_REASONS)
+    failing = sources_failing(sources)
+    recovering = state != 'healthy' and reasons == ['critical_incidents'] and failing is False
+    soft = state != 'healthy' and bool(reasons) and (releasing or recovering or set(reasons) <= SOFT_REASONS)
     # One clock for the whole release: pending items changing meanwhile must not restart it.
-    soft_key = 'version_mismatch' if releasing else signature
+    soft_key = 'version_mismatch' if releasing else 'recovering' if recovering else signature
     if (previous or {}).get('signature') == signature:
         if (previous or {}).get('softSince'):
             save({'state': previous.get('state'), 'signature': signature})
@@ -143,12 +168,14 @@ def main():
         now = time.time()
         since = previous.get('softSince') if (previous or {}).get('softSignature') == soft_key else None
         since = since or now
-        grace = SOFT_GRACE['version_mismatch'] if releasing else min(SOFT_GRACE[reason] for reason in reasons)
+        grace = (SOFT_GRACE['version_mismatch'] if releasing else RECOVERY_GRACE_SECONDS if recovering
+                 else min(SOFT_GRACE[reason] for reason in reasons))
         if now - since < grace:
             save({**{k: v for k, v in (previous or {}).items() if k in ('state', 'signature')},
                   'softSignature': soft_key, 'softSince': since})
             return
-        cause = ('versão nova sem propagar' if 'version_mismatch' in reasons
+        cause = ('incidente do Clube que não fechou, mesmo com as fontes lendo' if recovering
+                 else 'versão nova sem propagar' if 'version_mismatch' in reasons
                  else 'gateway de entrega sem resposta' if 'delivery_unconfigured' in reasons
                  else 'proteção de cota que não liberou')
         reasons_note = f"\nHá {int((now - since) // 60)} min ({cause})."
@@ -160,10 +187,17 @@ def main():
             notify(f'uol-ready-{signature}-{os.urandom(4).hex()}', 'UOL normalizado', 'O Worker e o gateway UOL voltaram ao normal.')
     else:
         snap = result.get('snapshot') or {}
-        body = (f"Estado: {state}\nMotivos: {', '.join(reasons) or '-'}\n"
-                f"Worker readyz HTTP {snap.get('readinessStatus')}, livez HTTP {snap.get('livenessStatus')}." + reasons_note
-                + describe_sources(sources))
-        notify(f'uol-ready-{signature}-{os.urandom(4).hex()}', f'UOL: {state}', body)
+        technical = (f"Estado: {state}\nMotivos: {', '.join(reasons) or '-'}\n"
+                     f"Worker readyz HTTP {snap.get('readinessStatus')}, livez HTTP {snap.get('livenessStatus')}." + reasons_note
+                     + describe_sources(sources))
+        if failing and ({'scan_stale', 'critical_incidents'} & set(reasons)) and not soft:
+            # The Worker is up; the Clube is what does not answer. Say so first, in plain words.
+            title = 'UOL: Clube não responde'
+            body = (f"O bot não está conseguindo ler o Clube UOL ({clube_summary(sources)}). "
+                    'Ofertas novas podem atrasar até ele voltar; avisamos quando normalizar.\n\n' + technical)
+        else:
+            title, body = f'UOL: {state}', technical
+        notify(f'uol-ready-{signature}-{os.urandom(4).hex()}', title, body)
     save({'state': state, 'signature': signature})
 
 

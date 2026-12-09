@@ -150,6 +150,41 @@ class ReadyAlertTest(unittest.TestCase):
         self.assertLessEqual(len(records), 40)
         self.assertEqual(records[-1]["n"], 99)
 
+    def test_clube_down_alert_names_the_clube_in_plain_words(self):
+        self.sources = {"api": {"lastError": "uol_api_http_500", "lastElapsedMs": 8000},
+                        "ticketListing": {"lastError": "timeout", "lastElapsedMs": 20000, "failureStreak": 3}}
+        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        title, body = self.sent[0]
+        self.assertEqual(title, "UOL: Clube não responde")
+        self.assertTrue(body.startswith("O bot não está conseguindo ler o Clube UOL (API: uol_api_http_500; página de ingressos: timeout)"))
+        self.assertIn("Motivos: critical_incidents, scan_stale", body)
+
+    def test_incident_tail_after_sources_recover_is_silent_until_it_outlasts_the_grace(self):
+        self.sources = {"api": {"lastError": "uol_api_http_500"}, "ticketListing": {"lastError": "timeout", "failureStreak": 3}}
+        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(len(self.sent), 1)
+        self.sources = {"api": {"lastError": "", "lastElapsedMs": 900}, "ticketListing": {"lastError": "", "failureStreak": 0}}
+        for minute in (5, 10, 15, 20):
+            self.run_at(minute, "degraded", ["critical_incidents"])
+        self.assertEqual(len(self.sent), 1)
+        self.run_at(25, "healthy", [])
+        self.assertEqual([title for title, _ in self.sent], ["UOL: Clube não responde", "UOL normalizado"])
+
+    def test_incident_tail_that_never_closes_alerts_after_the_grace(self):
+        self.sources = {"api": {"lastError": ""}, "ticketListing": {"lastError": "", "failureStreak": 0}}
+        self.run_at(0, "degraded", ["critical_incidents"])
+        self.run_at(15, "degraded", ["critical_incidents"])
+        self.assertEqual(self.sent, [])
+        self.run_at(20, "degraded", ["critical_incidents"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("incidente do Clube que não fechou", self.sent[0][1])
+
+    def test_critical_incident_with_unknown_or_failing_sources_still_alerts_at_once(self):
+        self.sources = None  # older Worker: no way to tell, keep the old behaviour
+        self.run_at(0, "degraded", ["critical_incidents"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][0], "UOL: degraded")
+
 
 if __name__ == "__main__":
     unittest.main()
