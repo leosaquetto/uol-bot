@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ PHONE_SILENCE_SECONDS = 72 * 3600
 # Rejections of the server receiver stop mattering after a quiet week.
 REJECTION_QUIET_SECONDS = 7 * 86400
 # Sparse sources: one observation newer than the failure is the whole evidence.
-SINGLE_EVIDENCE = ('phone_silent', 'push_rejections')
+SINGLE_EVIDENCE = ('phone_silent', 'push_rejections', 'code_drift', 'code_drift_unchecked')
 MAX_ATTEMPTS = 20
 RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
@@ -38,6 +39,20 @@ PUSH_SAMPLE_GAP_SECONDS = 900
 # Self-healing Cloudflare conditions (metrics sampling hiccup, optional work deferred by the
 # quota guard) only notify after this many continuous seconds; shorter blips recover by themselves.
 SUSTAINED_SECONDS = {'metrics_failed': 3600, 'quota_deferred': 7200}
+# Story destinations in the Worker receipt, with the names the owner knows them by.
+STORY_TARGET_LABELS = {'main': 'Telegram', 'canal2': 'Canal 2', 'discord': 'Discord', 'beeper': 'WhatsApp'}
+STORY_DONE_STATUSES = ('confirmed', 'skipped', 'expired')
+# Installed code compared with the public main branch once a day (three small GETs).
+DRIFT_SOURCES = (('/opt/uol-instagram-monitor', 'services/uol-ticket-research'),
+                 ('/opt/beeper-preview-gateway/src', 'services/beeper-preview-gateway/src'),
+                 ('/opt/saquetto-drops/src', 'services/saquetto-drops/src'))
+DRIFT_TREE_URL = 'https://api.github.com/repos/leosaquetto/uol-bot/git/trees/main:{}'
+DRIFT_FILE = re.compile(r'[A-Za-z0-9_.-]{1,80}\.(?:py|js|mjs|cjs)')
+DRIFT_CHECK_SECONDS = 86400
+DRIFT_RETRY_SECONDS = 3600
+# A merge is normally installed the same day; only a difference older than this is reported.
+DRIFT_GRACE_SECONDS = 86400
+DRIFT_UNCHECKED_SECONDS = 3 * 86400
 PUSH_REJECTION_KEYS = frozenset({
     'frames_rejected_' + reason for reason in
     ('type', 'size', 'json', 'shape', 'hello', 'ready', 'channel', 'version', 'data')
@@ -65,6 +80,86 @@ def instant(value):
 
 def iso(now):
     return dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def story_items(progress):
+    """Per-destination Story rows exported by the monitor, or None when it does not export them."""
+    items = progress.get('items')
+    if not isinstance(items, list):
+        return None
+    valid = []
+    for item in items:
+        if (isinstance(item, dict) and isinstance(item.get('storyId'), str)
+                and re.fullmatch(r'[0-9A-Za-z_]{1,40}', item['storyId'])
+                and isinstance(item.get('targets'), dict)):
+            valid.append(item)
+    return valid
+
+
+def story_label(item):
+    slug = item.get('slug')
+    return slug if isinstance(slug, str) and re.fullmatch(r'[A-Za-z0-9-]{1,80}', slug) else 'sem link'
+
+
+def target_state(target):
+    """done, refused (the Worker will not try again) or waiting."""
+    if not isinstance(target, dict):
+        return 'waiting'
+    status, error = target.get('status'), str(target.get('error') or '')
+    if status in STORY_DONE_STATUSES:
+        return 'done'
+    if status == 'held' and (re.fullmatch(r'upstream_http_[0-9]{3}', error) or error == 'retry_limit_reached'):
+        return 'refused'
+    return 'waiting'
+
+
+def targets_in(item, state):
+    return [name for name in STORY_TARGET_LABELS
+            if name in item['targets'] and target_state(item['targets'][name]) == state]
+
+
+def refusal_reason(target):
+    error = str((target or {}).get('error') or '')
+    if re.fullmatch(r'upstream_http_[0-9]{3}', error):
+        return 'HTTP ' + error[-3:]
+    return 'tentativas esgotadas'
+
+
+def labels(names):
+    names = [STORY_TARGET_LABELS[name] for name in names]
+    return names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' e ' + names[-1]
+
+
+def refusal_message(item, refused):
+    confirmed = [name for name in STORY_TARGET_LABELS
+                 if (item['targets'].get(name) or {}).get('status') == 'confirmed']
+    reasons = sorted({refusal_reason(item['targets'][name]) for name in refused})
+    text = ('Stories: ' + labels(refused) + (' recusou' if len(refused) == 1 else ' recusaram') + ' o Story '
+            + story_label(item) + ' (' + ', '.join(reasons) + ') e o Worker não tenta de novo. ')
+    text += ('Já saiu no ' + labels(confirmed) + '. ') if confirmed else 'Nenhum outro destino confirmou ainda. '
+    return text + 'Conferir o serviço desse destino na Oracle.'
+
+
+def git_blob_sha(path):
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+
+
+def fetch_tree(repo_dir):
+    """Blob SHAs of one directory of the public main branch; no credential is sent."""
+    request = urllib.request.Request(DRIFT_TREE_URL.format(repo_dir), headers={
+        'User-Agent': 'uol-oracle-supervisor', 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        body = response.read(1024 * 1024 + 1)
+    if len(body) > 1024 * 1024:
+        raise ValueError('tree_limit')
+    tree = json.loads(body)
+    if tree.get('truncated') or not isinstance(tree.get('tree'), list):
+        raise ValueError('tree_incomplete')
+    return {entry['path']: entry['sha'] for entry in tree['tree']
+            if isinstance(entry, dict) and entry.get('type') == 'blob'
+            and isinstance(entry.get('path'), str) and isinstance(entry.get('sha'), str)
+            and DRIFT_FILE.fullmatch(entry['path']) and not entry['path'].startswith('test')}
 
 
 def private_json(path, maximum=1024 * 1024):
@@ -224,6 +319,10 @@ class Supervisor:
         atomic_json(self.path, self.state)
 
     def collect(self):
+        try:
+            self.update_drift(self.clock())
+        except Exception:
+            pass  # The comparison never blocks the delivery checks.
         return {'units': {name: unit_state(name) for name in SERVICES},
                 'status': read_optional(self.directory / 'status.json'),
                 'loop': read_optional(self.directory / 'loop-heartbeat.json'),
@@ -322,11 +421,19 @@ class Supervisor:
                 and (last_success is None or now - last_success > 600)):
             add('instagram_collection', 'Instagram: três coletas falharam sem confirmação recente. Estado desconhecido; ausência de Stories não foi comprovada.')
         progress = status.get('outboxProgress') or {}
-        pending = progress.get('pending', 0) + progress.get('inFlight', 0)
+        items = story_items(progress)
+        for item in items or []:
+            refused = targets_in(item, 'refused')
+            if refused:
+                # A refusal is final for this Story: say once what failed and where, not "pending" for a day.
+                add('delivery_refused:' + item['storyId'], refusal_message(item, refused), True)
+        pending, waiting = self.waiting_stories(progress)
         if pending:
             self.state.setdefault('backlogObservedAt', iso(now))
             last_progress = instant(progress.get('lastProgressAt'))
-            oldest = progress.get('oldestPendingEpoch')
+            known = [item['firstSeenEpoch'] for item in waiting
+                     if isinstance(item.get('firstSeenEpoch'), (int, float))]
+            oldest = min(known) if known and len(waiting) == pending else progress.get('oldestPendingEpoch')
             if not isinstance(oldest, (int, float)) or oldest > now + 60:
                 oldest = instant(progress.get('oldestPendingAt'))
             if oldest is None or oldest > now + 60:
@@ -335,7 +442,7 @@ class Supervisor:
                 last_progress = None
             since = max(oldest, last_progress or 0)
             if now - since > 900:
-                add('delivery_backlog', 'Ingressos: entrega pendente há mais de 15 minutos sem progresso; verificar backoff e recibos.', True)
+                add('delivery_backlog', self.backlog_message(waiting), True)
         elif 'pending' in progress:
             self.state.pop('backlogObservedAt', None)
         usage = sources.get('usage', {})
@@ -366,6 +473,15 @@ class Supervisor:
         disk = sources.get('disk')
         if disk and disk.f_blocks and disk.f_bavail / disk.f_blocks < 0.2:
             add('oracle_disk', 'Oracle: menos de 20% do volume disponível.', True)
+        drifted, unchecked = self.drift_findings(now)
+        if drifted:
+            names = [name.rsplit('/', 1)[-1] for name in drifted]
+            add('code_drift', 'Oracle: ' + str(len(drifted)) + ' arquivo(s) instalado(s) diferente(s) do main há mais de '
+                'um dia (' + ', '.join(names[:5]) + ('…' if len(names) > 5 else '') + '). Instalar a versão do main '
+                'com backup e hash.')
+        if unchecked:
+            add('code_drift_unchecked', 'Oracle: há três dias sem conseguir comparar o código instalado com o main '
+                '(GitHub inacessível). A comparação segue tentando a cada hora.')
         for entry in self.config.get('credentialExpiries', []):
             remaining = instant(entry['expiresAt']) - now
             level = 'expired' if remaining <= 0 else '48h' if remaining <= 48 * 3600 else '7d' if remaining <= 7 * 86400 else None
@@ -375,6 +491,67 @@ class Supervisor:
                         '7d': 'Token Analytics vence em até sete dias; preparar renovação.'}[level]
                 add('credential:' + entry['name'] + ':' + level, text, level != '7d')
         return issues
+
+    @staticmethod
+    def waiting_stories(progress):
+        """(count, rows) of Stories still waiting for a retry; refused or finished ones do not count."""
+        items = story_items(progress)
+        pending = progress.get('pending', 0) + progress.get('inFlight', 0)
+        if not isinstance(pending, int) or pending < 0:
+            pending = 0
+        if items is None:
+            return pending, []
+        waiting = [item for item in items if targets_in(item, 'waiting')
+                   or not any(target_state(target) != 'waiting' for target in item['targets'].values())]
+        # Rows beyond the exported bound are unknown and stay counted as waiting.
+        return len(waiting) + max(0, pending - len(items)), waiting
+
+    @staticmethod
+    def backlog_message(waiting):
+        if not waiting:
+            return 'Stories: entrega parada há mais de 15 minutos; conferir o outbox do monitor na Oracle.'
+        first = waiting[0]
+        names = targets_in(first, 'waiting') or [name for name in STORY_TARGET_LABELS if name in first['targets']]
+        where = ('no ' + labels(names)) if names else 'em todos os destinos'
+        more = ' e mais ' + str(len(waiting) - 1) + ' Story(s)' if len(waiting) > 1 else ''
+        return ('Stories: o Story ' + story_label(first) + more + ' está parado há mais de 15 minutos ' + where
+                + '. O Worker ainda vai tentar de novo; se não andar, conferir esse destino.')
+
+    def update_drift(self, now, fetch=None, sources=DRIFT_SOURCES):
+        """Once a day, record installed files that differ from main; failures retry hourly, forever."""
+        drift = self.state.setdefault('codeDrift', {'files': {}})
+        attempted = instant(drift.get('attemptedAt'))
+        checked = instant(drift.get('checkedAt'))
+        if checked is not None and 0 <= now - checked < DRIFT_CHECK_SECONDS:
+            return
+        if attempted is not None and 0 <= now - attempted < DRIFT_RETRY_SECONDS:
+            return
+        drift['attemptedAt'] = iso(now)
+        fetch = fetch or fetch_tree
+        different = {}
+        try:
+            for installed_dir, repo_dir in sources:
+                for name, sha in fetch(repo_dir).items():
+                    path = Path(installed_dir) / name
+                    if path.is_file() and not path.is_symlink() and path.stat().st_size <= 5 * 1024 * 1024:
+                        if git_blob_sha(path) != sha:
+                            different[repo_dir + '/' + name] = True
+        except Exception:
+            drift['lastError'] = 'fetch_failed'
+            drift.setdefault('failingSince', iso(now))
+            return
+        previous = drift.get('files') or {}
+        drift['files'] = {name: previous.get(name) or iso(now) for name in sorted(different)}
+        drift['checkedAt'] = iso(now)
+        drift.pop('lastError', None)
+        drift.pop('failingSince', None)
+
+    def drift_findings(self, now):
+        drift = self.state.get('codeDrift') or {}
+        old = sorted(name for name, since in (drift.get('files') or {}).items()
+                     if instant(since) is not None and now - instant(since) >= DRIFT_GRACE_SECONDS)
+        failing = instant(drift.get('failingSince'))
+        return old, failing is not None and now - failing >= DRIFT_UNCHECKED_SECONDS
 
     def can_recover(self, key, sources, now):
         """Missing/unreadable state is never affirmative evidence of recovery."""
@@ -426,7 +603,17 @@ class Supervisor:
             if 'pending' not in progress:
                 return False
             last = instant(progress.get('lastProgressAt'))
-            return progress['pending'] + progress.get('inFlight', 0) == 0 or (last is not None and -60 <= now - last <= 900)
+            return self.waiting_stories(progress)[0] == 0 or (last is not None and -60 <= now - last <= 900)
+        if key.startswith('delivery_refused:'):
+            items = story_items(status.get('outboxProgress') or {})
+            story = key.split(':', 1)[1]
+            # Delivered or expired Stories leave the export; a missing export proves nothing.
+            return items is not None and not any(item['storyId'] == story and targets_in(item, 'refused')
+                                                 for item in items)
+        if key == 'code_drift':
+            return not self.drift_findings(now)[0]
+        if key == 'code_drift_unchecked':
+            return not self.drift_findings(now)[1]
         sample = usage.get('lastSample') or {}
         seen = instant(sample.get('observedAt'))
         metrics_fresh = seen is not None and -60 <= now - seen <= 1800 and sample.get('day') == iso(now)[:10]
@@ -518,7 +705,9 @@ class Supervisor:
         if key in ('instagram_auth', 'instagram_collection'):
             seen = instant(status.get('lastSuccessAt'))
             return seen if seen is not None and -60 <= now - seen <= 1800 else None
-        if key in ('delivery_backlog', 'push_settlement'):
+        if key in ('code_drift', 'code_drift_unchecked'):
+            return instant((self.state.get('codeDrift') or {}).get('checkedAt'))
+        if key in ('delivery_backlog', 'push_settlement') or key.startswith('delivery_refused:'):
             seen = instant(sources.get('loop', {}).get('loopAliveAt') or status.get('loopAliveAt'))
             return seen if seen is not None and -60 <= now - seen <= 300 else None
         if key == 'metrics_unpublished':
@@ -598,7 +787,11 @@ class Supervisor:
                                         + str(old.get('message', key))[:200], bool(old.get('critical'))))
                         old['lastNoticeAt'] = iso(now)
                     continue
-                if key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
+                if key.startswith('delivery_refused:'):
+                    changes.append(('ENCERRADO: o Story recusado saiu da fila do monitor (entregue ou expirado).', False))
+                elif key == 'code_drift':
+                    changes.append(('RESOLVIDO: o código instalado na Oracle voltou a ser igual ao main.', False))
+                elif key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
                     changes.append(('ENCERRADO: o receptor do servidor está há 7 dias sem novos descartes. Isso não '
                                     'comprova que ele receba Stories.', False))
                 else:

@@ -731,6 +731,22 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(self.m.state['pushReceiver']['fresh'])
         self.assertFalse(self.m.state['pushReceiver']['connected'])
 
+    def test_outbox_progress_exports_each_destination_with_fixed_fields(self):
+        self.baseline()
+        self.m.record(self.result())
+        self.m.flush(lambda c,p:{'status':'partial','targets':{
+            'main':{'status':'confirmed','messageId':'1','error':''},
+            'beeper':{'status':'held','error':'upstream_http_400','messageId':''},
+            'discord':{'status':'pending','error':'raw provider text: <b>no</b>'},
+            'other':{'status':'confirmed'}}}, self.media)
+        self.m.update_outbox_progress()
+        item, = self.m.state['outboxProgress']['items']
+        self.assertEqual(item['slug'], 'pQg-teatro')
+        self.assertEqual(item['storyId'], '4004391581161830448')
+        self.assertEqual(item['targets'], {'main':{'status':'confirmed','error':''},
+            'beeper':{'status':'held','error':'upstream_http_400'},
+            'discord':{'status':'pending','error':''}})
+
     def test_storage_network_does_not_block_story_collection_or_once_return(self):
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
         observer = SimpleNamespace(state={'nextEpoch': 0}, clock=lambda: self.now)
