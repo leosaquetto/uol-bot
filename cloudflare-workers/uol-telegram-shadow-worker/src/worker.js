@@ -2064,6 +2064,15 @@ export class UolTelegramShadow extends DurableObject {
     return true;
   }
 
+  // Folga para um carimbo lido do disco: logo depois de um reinício do DO, antes
+  // da primeira gravação desta instância, o valor pode estar até
+  // RUNTIME_STAMP_PERSIST_SECONDS atrasado (setMetadataLazy). Com a instância
+  // aquecida a folga é zero, então um bot travado continua sendo detectado igual.
+  diskStampSlackMs(key) {
+    if (this.metadataPersistedAt.has(key)) return 0;
+    return envNumber(this.env, "RUNTIME_STAMP_PERSIST_SECONDS", 300, 0, 3_600) * 1_000;
+  }
+
   // Snapshot runtime:*: conteúdo novo vai ao disco na hora; se só mudaram
   // carimbos (chaves terminadas em At/Ms), segue a regra de setMetadataLazy.
   persistRuntimeMetadata(key, snapshot) {
@@ -9569,13 +9578,15 @@ export class UolTelegramShadow extends DurableObject {
       Date.parse(this.runtimeValue("ticket_listing", "lastSuccessAt")),
     ].filter(Number.isFinite);
     const lastScanAt = sourceSuccessTimes.length ? Math.max(...sourceSuccessTimes) : Number.NaN;
-    const scanMaxAge = scanMaxAgeMs(now, this.env, Math.max(120_000, intervalSeconds * 6_000));
+    const scanMaxAge = scanMaxAgeMs(now, this.env, Math.max(120_000, intervalSeconds * 6_000)) +
+      this.diskStampSlackMs("runtime:critical_sources");
     const scanFresh = Number.isFinite(lastScanAt) && now - lastScanAt <= scanMaxAge;
     const lastMaintenanceAt = Date.parse(
       this.runtimeValue("maintenance", "lastCompletedAt", "maintenance_last_completed_at") || "",
     );
     const maintenanceRecentlyCompleted = Number.isFinite(lastMaintenanceAt) &&
-      now - lastMaintenanceAt <= scanMaxAgeMs(now, this.env, Math.max(120_000, maintenanceIntervalSeconds * 6_000));
+      now - lastMaintenanceAt <= scanMaxAgeMs(now, this.env, Math.max(120_000, maintenanceIntervalSeconds * 6_000)) +
+        this.diskStampSlackMs("runtime:maintenance");
     const debtLimit = debtCutoff(this.env, now);
     const incidents = this.sqlExec(
       `SELECT

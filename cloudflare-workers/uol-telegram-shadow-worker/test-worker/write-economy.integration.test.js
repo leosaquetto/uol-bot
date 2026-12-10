@@ -142,4 +142,48 @@ describe("economia de escritas nas rotas quentes", () => {
       await state.storage.deleteAlarm();
     });
   });
+
+  it("readiness tolera o carimbo do disco só antes da primeira gravação da instância", async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-cold-readiness");
+    await runInDurableObject(stub, async (instance) => {
+      const stamp = (ageSeconds) => {
+        const at = new Date(Date.now() - ageSeconds * 1_000).toISOString();
+        return JSON.stringify({ api: { lastSuccessAt: at }, ticketListing: { lastSuccessAt: at } });
+      };
+      // Simula um reinício: o valor vem do disco, sem gravação desta instância.
+      const coldRead = async (ageSeconds) => {
+        instance.setMetadata("runtime:critical_sources", stamp(ageSeconds));
+        instance.metadataCache.clear();
+        instance.runtimeSnapshotCache.clear();
+        instance.metadataPersistedAt.clear();
+        instance.readinessCache = null;
+        return (await instance.getReadiness()).checks.scanFresh;
+      };
+      // Teto de dia no teste: 120 s. Carimbo de 4 min atrás, recém-lido do disco: ok.
+      expect(await coldRead(240)).toBe(true);
+      // Instância aquecida (já gravou): o mesmo carimbo é atraso de verdade.
+      instance.setMetadata("runtime:critical_sources", stamp(240));
+      instance.readinessCache = null;
+      expect((await instance.getReadiness()).checks.scanFresh).toBe(false);
+      // Bot parado de verdade continua acusado mesmo depois de reinício.
+      expect(await coldRead(15 * 60)).toBe(false);
+    });
+  });
+
+  it("regravar uma anotação existente custa 1 linha (a chave não muda o índice)", async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-metadata-row");
+    await runInDurableObject(stub, async (instance, state) => {
+      const upsert = (value) => {
+        const cursor = state.storage.sql.exec(
+          "INSERT INTO metadata(key, value) VALUES ('runtime:probe', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          value,
+        );
+        cursor.toArray();
+        return cursor.rowsWritten;
+      };
+      expect(upsert("a")).toBe(2); // chave nova: linha + índice
+      expect(upsert("b")).toBe(1); // chave existente: só a linha
+      expect(upsert("c")).toBe(1);
+    });
+  });
 });
