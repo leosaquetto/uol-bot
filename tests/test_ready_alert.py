@@ -39,34 +39,58 @@ class ReadyAlertTest(unittest.TestCase):
                 mock.patch("builtins.print"):
             monitor.main()
 
+    def titles(self):
+        return [title for title, _ in self.sent]
+
     def test_release_with_old_pending_items_is_silent(self):
         self.run_at(0, "degraded", ["dead_letters", "unknown_deliveries"])
-        self.sent.clear()
         self.run_at(5, "outage", RELEASE)
-        self.assertEqual(self.sent, [])
         self.run_at(10, "healthy", [])
-        self.assertEqual([title for title, _ in self.sent], ["UOL normalizado"])
-
-    def test_release_during_healthy_period_sends_nothing(self):
-        self.run_at(0, "healthy", [])
-        self.run_at(5, "outage", ["version_mismatch"])
-        self.run_at(10, "healthy", [])
+        self.run_at(25, "healthy", [])
         self.assertEqual(self.sent, [])
 
-    def test_stuck_release_alerts_after_grace_even_if_pending_items_change(self):
+    def test_stuck_release_alerts_once_after_grace_even_if_pending_items_change(self):
         self.run_at(0, "outage", ["version_mismatch"])
         self.run_at(5, "outage", RELEASE)
         self.run_at(10, "outage", ["unknown_deliveries", "version_mismatch"])
         self.assertEqual(self.sent, [])
         self.run_at(15, "outage", RELEASE)
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("versão nova sem propagar", self.sent[0][1])
+        self.assertEqual(self.titles(), ["UOL: versão nova não assumiu"])
         self.run_at(20, "outage", RELEASE)
         self.assertEqual(len(self.sent), 1)
 
-    def test_worker_failure_during_release_alerts_at_once(self):
-        self.run_at(0, "outage", ["scan_stale", "version_mismatch"])
+    def test_degraded_alone_never_notifies(self):
+        # 09/12: quota deferral for hours and a critical incident tail; the Worker alerts what needs the owner.
+        for minute in range(0, 300, 5):
+            self.run_at(minute, "degraded", ["maintenance_deferred"] if minute < 150 else ["critical_incidents"])
+        self.run_at(300, "healthy", [])
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.history())
+
+    def test_flapping_episode_sends_one_alert_and_one_recovery(self):
+        # 09/12 11:05-12:34: degraded and outage alternating sent six notices.
+        self.run_at(0, "degraded", ["critical_incidents"])
+        self.run_at(10, "outage", ["critical_incidents", "scan_stale"])
+        self.run_at(20, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(self.sent, [])
+        self.run_at(25, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(self.titles(), ["UOL: bot com problema"])
+        self.run_at(30, "degraded", ["critical_incidents"])
+        self.run_at(35, "outage", ["critical_incidents", "scan_stale"])
+        self.run_at(40, "healthy", [])
+        self.run_at(45, "outage", ["critical_incidents", "scan_stale"])
+        self.run_at(50, "healthy", [])
+        self.run_at(55, "healthy", [])
         self.assertEqual(len(self.sent), 1)
+        self.run_at(60, "healthy", [])
+        self.assertEqual(self.titles(), ["UOL: bot com problema", "UOL normalizado"])
+        self.assertIn("durou cerca de 50 min", self.sent[-1][1])
+
+    def test_open_episode_reminds_once_a_day(self):
+        for minute in range(0, 60 * 25, 5):
+            self.run_at(minute, "outage", ["alarm_stale"])
+        self.assertEqual(len(self.sent), 2)
+        self.assertTrue(self.sent[1][1].startswith("Continua: "))
 
     def test_broken_monitor_reports_after_three_failures_and_clears(self):
         failed = SimpleNamespace(returncode=1, stdout="", stderr="boom")
@@ -80,29 +104,14 @@ class ReadyAlertTest(unittest.TestCase):
             self.assertEqual(monitor.run(), 0)
         self.assertFalse(os.path.exists(monitor.STATE_FILE + ".failures"))
 
-    def test_gateway_probe_blip_is_silent(self):
-        # One slow gateway probe marks delivery_unconfigured; the next probe is healthy again.
+    def test_gateway_probe_blips_are_silent(self):
         self.run_at(0, "outage", ["delivery_unconfigured"])
         self.run_at(5, "healthy", [])
-        self.assertEqual(self.sent, [])
-
-    def test_gateway_outage_alerts_after_grace_and_recovers(self):
-        self.run_at(0, "outage", ["delivery_unconfigured"])
-        self.run_at(10, "outage", ["delivery_unconfigured"])
-        self.assertEqual(self.sent, [])
-        self.run_at(15, "outage", ["delivery_unconfigured"])
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("gateway de entrega sem resposta", self.sent[0][1])
-        self.run_at(20, "healthy", [])
-        self.assertEqual(self.sent[-1][0], "UOL normalizado")
-
-    def test_whatsapp_gateway_probe_blips_are_silent(self):
-        # 09/12 night: quota deferral with two isolated slow probes to the WhatsApp gateway.
-        self.run_at(0, "degraded", ["maintenance_deferred"])
-        self.run_at(5, "outage", ["beeper_gateway_unavailable", "maintenance_deferred"])
         self.run_at(10, "degraded", ["maintenance_deferred"])
-        self.run_at(15, "outage", ["beeper_gateway_unavailable"])
-        self.run_at(20, "healthy", [])
+        self.run_at(15, "outage", ["beeper_gateway_unavailable", "maintenance_deferred"])
+        self.run_at(20, "degraded", ["maintenance_deferred"])
+        self.run_at(25, "outage", ["beeper_gateway_unavailable"])
+        self.run_at(30, "healthy", [])
         self.assertEqual(self.sent, [])
 
     def test_whatsapp_gateway_outage_alerts_after_grace_and_recovers(self):
@@ -110,14 +119,11 @@ class ReadyAlertTest(unittest.TestCase):
         self.run_at(10, "outage", ["beeper_gateway_unavailable"])
         self.assertEqual(self.sent, [])
         self.run_at(15, "outage", ["beeper_gateway_unavailable"])
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("gateway do WhatsApp sem resposta", self.sent[0][1])
-        self.run_at(20, "healthy", [])
-        self.assertEqual([title for title, _ in self.sent][-1], "UOL normalizado")
-
-    def test_pending_items_without_release_alert_at_once(self):
-        self.run_at(0, "degraded", ["dead_letters"])
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.titles(), ["UOL: WhatsApp sem resposta"])
+        self.assertIn("Telegram e Discord seguem", self.sent[0][1])
+        for minute in (20, 25, 30):
+            self.run_at(minute, "healthy", [])
+        self.assertEqual(self.titles()[-1], "UOL normalizado")
 
     def history(self):
         try:
@@ -129,24 +135,25 @@ class ReadyAlertTest(unittest.TestCase):
     def test_unhealthy_runs_keep_the_cause_and_alert_names_it(self):
         self.sources = {"api": {"lastError": "uol_api_http_503", "lastElapsedMs": 10000},
                         "ticketListing": {"lastError": "uol_http_500", "lastElapsedMs": 1200, "failureStreak": 4}}
-        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        for minute in (0, 10, 20, 30):
+            self.run_at(minute, "outage", ["critical_incidents", "scan_stale"])
         self.assertEqual(len(self.sent), 1)
         self.assertIn("API: uol_api_http_503", self.sent[0][1])
         self.assertIn("página de ingressos: uol_http_500", self.sent[0][1])
         self.assertIn("4 falhas seguidas", self.sent[0][1])
-        self.run_at(5, "outage", ["critical_incidents", "scan_stale"])
         self.sources = None
-        self.run_at(10, "healthy", [])
+        self.run_at(35, "healthy", [])
         records = self.history()
-        self.assertEqual([r["state"] for r in records], ["outage", "outage", "healthy"])
+        self.assertEqual([r["state"] for r in records], ["outage"] * 4 + ["healthy"])
         self.assertEqual(records[0]["sources"]["ticketListing"]["lastError"], "uol_http_500")
-        self.assertIsNone(records[2]["sources"])
+        self.assertIsNone(records[-1]["sources"])
 
     def test_healthy_runs_write_no_history_and_missing_sources_do_not_break_alert(self):
         self.run_at(0, "healthy", [])
         self.run_at(5, "healthy", [])
         self.assertEqual(self.history(), [])
-        self.run_at(10, "degraded", ["dead_letters"])
+        self.run_at(10, "outage", ["alarm_stale"])
+        self.run_at(25, "outage", ["alarm_stale"])
         self.assertEqual(len(self.sent), 1)
         self.assertNotIn("Fontes:", self.sent[0][1])
 
@@ -169,40 +176,37 @@ class ReadyAlertTest(unittest.TestCase):
         self.assertLessEqual(len(records), 40)
         self.assertEqual(records[-1]["n"], 99)
 
-    def test_clube_down_alert_names_the_clube_in_plain_words(self):
+    def test_clube_down_alerts_after_thirty_minutes_in_plain_words(self):
         self.sources = {"api": {"lastError": "uol_api_http_500", "lastElapsedMs": 8000},
                         "ticketListing": {"lastError": "timeout", "lastElapsedMs": 20000, "failureStreak": 3}}
-        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        for minute in (0, 10, 25):
+            self.run_at(minute, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(self.sent, [])
+        self.run_at(30, "outage", ["critical_incidents", "scan_stale"])
         title, body = self.sent[0]
-        self.assertEqual(title, "UOL: Clube não responde")
-        self.assertTrue(body.startswith("O bot não está conseguindo ler o Clube UOL (API: uol_api_http_500; página de ingressos: timeout)"))
+        self.assertEqual(title, "UOL: Clube fora do ar")
+        self.assertTrue(body.startswith("há 30 min o bot não consegue ler o Clube UOL (API: uol_api_http_500; página de ingressos: timeout)"))
         self.assertIn("Motivos: critical_incidents, scan_stale", body)
 
-    def test_incident_tail_after_sources_recover_is_silent_until_it_outlasts_the_grace(self):
-        self.sources = {"api": {"lastError": "uol_api_http_500"}, "ticketListing": {"lastError": "timeout", "failureStreak": 3}}
+    def test_short_clube_outage_and_its_incident_tail_are_silent(self):
+        # 09/12 16:11: the Clube answered again within 15 min; the incident tail stays degraded.
+        self.sources = {"api": {"lastError": "timeout"}, "ticketListing": {"lastError": "timeout", "failureStreak": 3}}
         self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
-        self.assertEqual(len(self.sent), 1)
-        self.sources = {"api": {"lastError": "", "lastElapsedMs": 900}, "ticketListing": {"lastError": "", "failureStreak": 0}}
-        for minute in (5, 10, 15, 20):
-            self.run_at(minute, "degraded", ["critical_incidents"])
-        self.assertEqual(len(self.sent), 1)
-        self.run_at(25, "healthy", [])
-        self.assertEqual([title for title, _ in self.sent], ["UOL: Clube não responde", "UOL normalizado"])
-
-    def test_incident_tail_that_never_closes_alerts_after_the_grace(self):
+        self.run_at(10, "outage", ["critical_incidents", "scan_stale"])
         self.sources = {"api": {"lastError": ""}, "ticketListing": {"lastError": "", "failureStreak": 0}}
-        self.run_at(0, "degraded", ["critical_incidents"])
-        self.run_at(15, "degraded", ["critical_incidents"])
+        for minute in (15, 20, 25, 30):
+            self.run_at(minute, "degraded", ["critical_incidents"])
+        self.run_at(35, "healthy", [])
         self.assertEqual(self.sent, [])
-        self.run_at(20, "degraded", ["critical_incidents"])
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("incidente do Clube que não fechou", self.sent[0][1])
 
-    def test_critical_incident_with_unknown_or_failing_sources_still_alerts_at_once(self):
-        self.sources = None  # older Worker: no way to tell, keep the old behaviour
-        self.run_at(0, "degraded", ["critical_incidents"])
-        self.assertEqual(len(self.sent), 1)
-        self.assertEqual(self.sent[0][0], "UOL: degraded")
+    def test_failing_or_unknown_sources_with_worker_failure_alert_after_fifteen_minutes(self):
+        self.sources = None
+        self.run_at(0, "outage", ["critical_incidents", "scan_stale"])
+        self.run_at(10, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(self.sent, [])
+        self.run_at(15, "outage", ["critical_incidents", "scan_stale"])
+        self.assertEqual(self.titles(), ["UOL: bot com problema"])
+
 
 
 if __name__ == "__main__":

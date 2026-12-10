@@ -56,9 +56,15 @@ Forwards automáticos de Stories no grupo de comentários do Telegram são separ
 ## Avisos de entrega do supervisor (09/12/2026)
 
 - O monitor exporta em `outboxProgress.items` (até 10 Stories) o estado de cada destino: Telegram (`main`), Canal 2, Discord e WhatsApp (`beeper`), só com status e código de erro.
-- **Destino recusado** (`held` com `upstream_http_*` ou `retry_limit_reached`, que o Worker não tenta de novo): um aviso crítico por Story, com o destino, o motivo e onde já saiu. Fecha com `ENCERRADO` quando o Story sai da fila (entregue ou expirado). Esse Story não conta mais como pendente.
+- **Destino recusado** (`held` com `upstream_http_*` ou `retry_limit_reached`, que o Worker não tenta de novo): uma linha por Story no resumo diário, com o destino, o motivo e onde já saiu; fecha quando o Story sai da fila (entregue ou expirado). Esse Story não conta mais como pendente.
 - **Destino esperando** há mais de 15 min sem progresso: o aviso `delivery_backlog` diz o Story e o destino.
-- **Código instalado × `main`:** uma vez por dia o supervisor compara, pelo SHA do blob, os `.py`/`.js` de `/opt/uol-instagram-monitor`, `/opt/beeper-preview-gateway/src` e `/opt/saquetto-drops/src` com o `main` público (3 GETs sem credencial em `api.github.com`). Diferença com mais de 1 dia vira aviso comum; falha na consulta tenta de novo a cada hora e avisa depois de 3 dias sem comparar. Origem: o uol-bot#171 ficou 12 dias sem instalação e os Stories com código "q…" não foram ao WhatsApp.
+- **Código instalado × `main`:** uma vez por dia o supervisor compara, pelo SHA do blob, os `.py`/`.js` de `/opt/uol-instagram-monitor`, `/opt/beeper-preview-gateway/src` e `/opt/saquetto-drops/src` com o `main` público (3 GETs sem credencial em `api.github.com`). Diferença com mais de 1 dia entra no resumo diário; falha na consulta tenta de novo a cada hora e avisa depois de 3 dias sem comparar. Origem: o uol-bot#171 ficou 12 dias sem instalação e os Stories com código "q…" não foram ao WhatsApp.
+
+## O que avisa na hora e o que vai no resumo (10/12/2026)
+
+- Decisão do dono ("acho eles chatíssimos"): na hora só o que pede ação ou impede entrega: serviço parado, monitor sem sinal de vida, recepção push bloqueada, sessão do Instagram, entrega de Story parada há 15 min (`delivery_backlog`), armazenamento do push em 80%, disco da Oracle e credencial vencendo (`IMMEDIATE_PREFIXES`). Esses relembram uma vez por dia e avisam quando resolvem.
+- O resto (métricas e cota da Cloudflare, Story recusado, coletas do Instagram, descartes do push, código diferente do `main`, supervisão retomada) vai num **resumo diário às 09h BRT** ("UOL: resumo do dia (Oracle)"), com o que abriu, o que fechou e o que continua aberto. Sem nada a dizer, não manda.
+- O monitor da gcp-box (`ops/gcp-ready-monitor`) manda um aviso por episódio: Clube fora do ar só depois de 30 min, outra queda depois de 15 min, "degraded" sozinho nunca; um "UOL normalizado" depois de 10 min saudável.
 
 ## Limites, sessão e recuperação
 
