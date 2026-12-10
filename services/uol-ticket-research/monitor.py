@@ -37,6 +37,17 @@ PUSH_CORRELATION_WAIT = 600
 PUSH_SETTLEMENT_SECONDS = 600
 PUSH_SETTLEMENT_DELAYS = (30, 60, 120)
 PUSH_SETTLEMENT_ATTEMPTS = 4
+# Instagram accounts read in turns (owner, 10/12/2026). 'a' keeps the original session.json.
+ACCOUNT_ID = re.compile(r'[a-z]')
+MAX_ACCOUNTS = 2
+AUTH_BACKOFF_SECONDS = 6*3600
+# A fallen account gets one read on a new phone/push signal at most this often,
+# so it rejoins as soon as the owner clears the challenge, without waiting 6 h.
+ACCOUNT_PROBE_SECONDS = 1800
+
+
+def account_session_name(account):
+    return 'session.json' if account == 'a' else 'session-' + account + '.json'
 
 
 def canonical(value):
@@ -112,6 +123,11 @@ def private_config(path):
         period = config['pollIntervalSeconds']
         if type(period) is not int or not JSON_PERIOD <= period <= 3600:
             raise ValueError('invalid_poll_interval')
+    if 'instagramAccounts' in config:
+        accounts = config['instagramAccounts']
+        if (type(accounts) is not list or not 1 <= len(accounts) <= MAX_ACCOUNTS or len(set(accounts)) != len(accounts)
+                or any(type(item) is not str or not ACCOUNT_ID.fullmatch(item) for item in accounts)):
+            raise ValueError('invalid_instagram_accounts')
     if 'maxDailyRequests' in config:
         limit = config['maxDailyRequests']
         maximum = JSON_DAILY_REQUESTS if config.get('collectionBackend') == 'json' else 600
@@ -222,6 +238,7 @@ class Monitor:
             self.state['activePollPeriodSeconds'] = 0
             self.state.setdefault('pushSettlementExhaustedBatches', 0)
             self.state.setdefault('pushSettlement', {'status': 'idle', 'exhaustedBatches': 0})
+        self.init_accounts()
         self._committed_changes = self.db.total_changes
         self._next_checkpoint = 0
         self._next_coverage_refresh = 0
@@ -231,6 +248,82 @@ class Monitor:
             self._saved_status = canonical(json.loads((self.directory/'status.json').read_text()))
         except (OSError, ValueError):
             self._saved_status = None
+
+    def account_ids(self):
+        return list(self.config.get('instagramAccounts', ['a']))
+
+    def session_path(self, account=None):
+        account = account or self.state.get('reservedAccount')
+        return self.directory/account_session_name(account if account in self.account_ids() else self.account_ids()[0])
+
+    def session_fingerprint(self, account):
+        # Only metadata: a session file replaced by the owner's import differs here.
+        try:
+            info = os.stat(self.session_path(account), follow_symlinks=False)
+        except OSError:
+            return None
+        return [info.st_ino, info.st_size, info.st_mtime_ns]
+
+    def init_accounts(self):
+        known = self.state.get('instagramAccounts')
+        legacy = not isinstance(known, dict)
+        known = known if isinstance(known, dict) else {}
+        accounts = {account: known.get(account) or {'status': 'active', 'blockedUntil': 0, 'reads': 0}
+                    for account in self.account_ids()}
+        if (legacy and self.state.get('sourceStatus') == 'auth_required'
+                and self.state.get('retryNotBefore', 0) > self.clock()):
+            # Upgrade: the single account's pending authentication backoff stays with it.
+            first = self.account_ids()[0]
+            accounts[first].update(status='auth_required', blockedUntil=self.state['retryNotBefore'],
+                                   lastAttemptEpoch=self.clock(),
+                                   probeAfterSequence=self.state.get('consumedSignalSequence', 0),
+                                   sessionFingerprint=self.session_fingerprint(first),
+                                   reason=str((self.state.get('lastResult') or {}).get('reason') or '')[:48])
+            self.state['retryCause'] = 'auth'
+        self.state['instagramAccounts'] = accounts
+        self.state['nextAccountIndex'] = self.state.get('nextAccountIndex', 0) % len(accounts)
+
+    def account_ready(self, account, now):
+        entry = self.state['instagramAccounts'][account]
+        if entry.get('status') == 'active' or now >= entry.get('blockedUntil', 0):
+            return True
+        # A new session imported by the owner replaces the one that was challenged.
+        return self.session_fingerprint(account) != entry.get('sessionFingerprint')
+
+    def choose_account(self, now, sequence):
+        """Next account in turn; a fallen one may probe once per new signal and 30 minutes."""
+        ids = self.account_ids()
+        start = self.state.get('nextAccountIndex', 0) % len(ids)
+        ready = None
+        for account in ids[start:] + ids[:start]:
+            entry = self.state['instagramAccounts'][account]
+            if self.account_ready(account, now):
+                ready = ready or (account, 'rotation')
+            elif (sequence > entry.get('probeAfterSequence', 0)
+                  and now >= entry.get('lastAttemptEpoch', 0) + ACCOUNT_PROBE_SECONDS):
+                return account, 'probe'
+        return ready
+
+    def source_blocked(self, now, sequence):
+        # Authentication blocks belong to each account; every other backoff is shared.
+        if self.state.get('retryCause') != 'auth' and now < self.state.get('retryNotBefore', 0):
+            return True
+        return self.choose_account(now, sequence) is None
+
+    def source_resume_epoch(self, now):
+        waits = [self.state['instagramAccounts'][account].get('blockedUntil', 0) for account in self.account_ids()
+                 if not self.account_ready(account, now)]
+        earliest = min(waits) if len(waits) == len(self.account_ids()) else 0
+        shared = self.state.get('retryNotBefore', 0) if self.state.get('retryCause') != 'auth' else 0
+        return max(shared, earliest)
+
+    def reserve_account(self, now, sequence):
+        account, mode = self.choose_account(now, sequence) or (self.account_ids()[0], 'rotation')
+        if mode == 'rotation':
+            ids = self.account_ids()
+            self.state['nextAccountIndex'] = (ids.index(account)+1) % len(ids)
+        self.state.update(reservedAccount=account, reservedAccountMode=mode, reservedAccountSequence=sequence)
+        return account
 
     def validate_local_session(self):
         # File validity is independent of the last remote collection result.
@@ -422,13 +515,14 @@ class Monitor:
                 if type(external) not in (int, float) or not math.isfinite(external):
                     raise ValueError('invalid_fbns_guard')
                 if external > now:
-                    self.state.update(retryNotBefore=external, nextPoll=external, sourceStatus='rate_limited')
+                    self.state.update(retryNotBefore=external, nextPoll=external, sourceStatus='rate_limited',
+                                      retryCause='rate_limited')
                     self.save()
         if self.config.get('pushMode') == 'push_only':
             return self.reserve_push_only(now, push)
         pending = push['sequence'] > self.state.get('consumedSignalSequence', 0)
         event_due = pending and now >= self.state.get('pushAttemptNotBefore', 0)
-        if now < self.state.get('retryNotBefore', 0):
+        if self.source_blocked(now, push['sequence']):
             return False
         if (self.config.get('collectionBackend') == 'json'
                 and now < self.state.get('lastSourceAttemptEpoch', 0) + self.poll_period()):
@@ -442,10 +536,12 @@ class Monitor:
         cost = self.collection_cost()
         if used + cost > self.daily_limit():
             first = self.db.execute('SELECT min(at) FROM polls WHERE at>?', (now-86400,)).fetchone()[0]
-            self.state.update(sourceStatus='budget_wait', nextPoll=first+86401, retryNotBefore=first+86401)
+            self.state.update(sourceStatus='budget_wait', nextPoll=first+86401, retryNotBefore=first+86401,
+                              retryCause='budget')
             self.save()
             return False
         self.db.execute('INSERT INTO polls VALUES(?,?,NULL)', (now, cost))
+        self.reserve_account(now, push['sequence'])
         self.state['lastSourceAttemptEpoch'] = now
         self.state['nextPoll'] = 0 if self.config.get('pushMode') == 'push_only' else now + self.poll_period()
         self.state['reservedSignalSequence'] = push['sequence'] if pending else 0
@@ -502,10 +598,10 @@ class Monitor:
     def reserve_push_only(self, now, push):
         batch = self.state.get('pushBatch')
         if (batch and batch.get('externalNotificationSignals')
-                and now < self.state.get('retryNotBefore', 0)):
+                and self.source_blocked(now, push['sequence'])):
             # A guarded source failure must not consume the phone's durable wake
             # before its next permitted attempt. Native-only settlement is unchanged.
-            resume = self.state['retryNotBefore']
+            resume = self.source_resume_epoch(now)
             deadline = max(batch['deadlineEpoch'], resume+PUSH_SETTLEMENT_SECONDS)
             attempt = max(batch['nextAttemptEpoch'], resume)
             if deadline != batch['deadlineEpoch'] or attempt != batch['nextAttemptEpoch']:
@@ -519,7 +615,7 @@ class Monitor:
             self.save()
             batch = None
         # Source backoff remains authoritative even if a batch times out while waiting.
-        if now < self.state.get('retryNotBefore', 0):
+        if self.source_blocked(now, push['sequence']):
             return False
         if batch:
             if now < batch['nextAttemptEpoch']:
@@ -531,7 +627,8 @@ class Monitor:
         cost = self.collection_cost()
         if used+cost > self.daily_limit():
             first = self.db.execute('SELECT min(at) FROM polls WHERE at>?', (now-86400,)).fetchone()[0]
-            self.state.update(sourceStatus='budget_wait', nextPoll=first+86401, retryNotBefore=first+86401)
+            self.state.update(sourceStatus='budget_wait', nextPoll=first+86401, retryNotBefore=first+86401,
+                              retryCause='budget')
             self.save()
             return False
         if batch is None:
@@ -559,6 +656,7 @@ class Monitor:
             delay = max(delay, 60)
         batch['nextAttemptEpoch'] = now+delay
         self.db.execute('INSERT INTO polls VALUES(?,?,NULL)', (now, cost))
+        self.reserve_account(now, push['sequence'])
         self.state.update(nextPoll=0, reservedSignalSequence=batch['throughSequence'],
                           pushAttemptNotBefore=now+15, lastPollTrigger='push')
         self.update_push_settlement(batch)
@@ -621,7 +719,12 @@ class Monitor:
         s['lastObservationAt'] = result['checkedAt']
         s['lastResult'] = {k: result.get(k) for k in ('status', 'reason', 'duration_ms', 'requests', 'body_bytes',
                                                     'structuralDiagnostics', 'browserFallback', 'gateClicked')}
+        previous_status = s['sourceStatus']
         s['sourceStatus'] = result['status']
+        account = s.get('reservedAccount') if s.get('reservedAccount') in s['instagramAccounts'] else self.account_ids()[0]
+        entry = s['instagramAccounts'][account]
+        entry.update(lastAttemptEpoch=now, lastAttemptAt=result['checkedAt'], reads=entry.get('reads', 0)+1)
+        failover = False
         identity = result.get('profileIdentity')
         if (self.config.get('collectionBackend') == 'json' and isinstance(identity, dict)
                 and identity.get('username') == 'clubeuol' and isinstance(identity.get('id'), str)
@@ -634,6 +737,10 @@ class Monitor:
             if baseline:
                 s['coverageBaselineAt'] = result['checkedAt']
             s.update(failures=0, lastSuccessAt=result['checkedAt'], lastSuccessEpoch=now, retryNotBefore=0)
+            if entry.get('status') != 'active':
+                entry['recoveredAt'] = result['checkedAt']
+            entry.update(status='active', blockedUntil=0, reason='', lastSuccessAt=result['checkedAt'])
+            entry.pop('sessionFingerprint', None)
             s['currentStoryIds'] = [x['storyId'] for x in result['stories']]
             for story in result['stories']:
                 if epoch(story['expiresAt']) <= now:
@@ -687,16 +794,40 @@ class Monitor:
             # A suspended account is usually fixed by the owner within hours: keep the normal (at most 1 h) backoff.
             if ((result['status'] == 'auth_required' and result.get('reason') != 'account_suspended')
                     or result.get('reason') == 'session_write_failed'):
-                delay = 6*3600
+                delay = AUTH_BACKOFF_SECONDS
             elif result['status'] == 'rate_limited':
                 minimum = 21600 if 'pollIntervalSeconds' in self.config or self.config.get('collectionBackend') == 'json' else 3600
                 delay = max(minimum, result.get('retryAfterSeconds', 0))
             else:
                 delay = min(3600, self.poll_period()*2**min(s['failures'], 5))
-            s['nextPoll'] = now + delay
-            s['retryNotBefore'] = s['nextPoll']
+            if result['status'] == 'auth_required' or result.get('reason') == 'session_write_failed':
+                # Only this account waits; another ready account takes the next read at once.
+                entry.update(status='auth_required', reason=str(result.get('reason') or '')[:48],
+                             blockedUntil=now+delay, failedAt=result['checkedAt'],
+                             probeAfterSequence=max(s.get('reservedAccountSequence', 0), entry.get('probeAfterSequence', 0)),
+                             sessionFingerprint=self.session_fingerprint(account))
+                s['retryCause'] = 'auth'
+                # The fallen account just tried, so any choice now is another account (in turn or its one probe).
+                failover = self.choose_account(now, s.get('reservedAccountSequence', 0)) is not None
+                if failover:
+                    s.update(nextPoll=now, retryNotBefore=0, sourceStatus=previous_status,
+                             lastFailover={'from': account, 'at': result['checkedAt']})
+                else:
+                    s['nextPoll'] = s['retryNotBefore'] = self.source_resume_epoch(now)
+            else:
+                s['nextPoll'] = now + delay
+                s['retryNotBefore'] = s['nextPoll']
+                s['retryCause'] = result['status'] if result['status'] == 'rate_limited' else 'source'
         if self.config.get('pushMode') == 'push_only':
+            batch = s.get('pushBatch')
+            if failover and batch:
+                # The fallen account's read does not spend one of the signal's attempts.
+                batch['attempts'] = max(0, batch['attempts']-1)
             self.settle_push_batch(result, now)
+            batch = s.get('pushBatch')
+            if failover and batch:
+                batch['nextAttemptEpoch'] = now
+                self.update_push_settlement(batch)
         self.db.execute('DELETE FROM polls WHERE at<?', (now-7*86400,))
         self.db.execute("DELETE FROM outbox WHERE expires<? AND status='delivered'", (now-30*86400,))
         self.db.execute("""DELETE FROM story_coverage WHERE CAST(json_extract(value, '$.firstSeenEpoch') AS REAL)<?
@@ -725,7 +856,7 @@ class Monitor:
                 self.state['mediaRequests'] = self.state.get('mediaRequests', 0)+1
                 # CDN requests carry no Instagram cookies, authorization or password.
                 try:
-                    ua = json.loads((self.directory/'session.json').read_text()).get('user_agent','UOLInstagramMonitor/1.0')
+                    ua = json.loads(self.session_path().read_text()).get('user_agent','UOLInstagramMonitor/1.0')
                 except (OSError,ValueError):
                     ua = 'UOLInstagramMonitor/1.0'
                 media = media_fetch(payload, ua)
@@ -878,13 +1009,13 @@ def run(directory, config_path, once=False):
                     try:
                         if config.get('collectionBackend') == 'json':
                             from instagram_json import JsonInstagramClient
-                            result = JsonInstagramClient(directory/'session.json',
+                            result = JsonInstagramClient(monitor.session_path(),
                                 profile_identity=monitor._reserved_profile_identity).collect()
                         else:
-                            result = InstagramClient(directory/'session.json').collect()
+                            result = InstagramClient(monitor.session_path()).collect()
                         if config.get('browserGateFallback') is True:
                             from instagram_browser import browser_gate_fallback
-                            result = browser_gate_fallback(result, directory/'session.json', enabled=True)
+                            result = browser_gate_fallback(result, monitor.session_path(), enabled=True)
                     except SessionError as e:
                         result = {'checkedAt': timestamp(), 'status': 'auth_required', 'reason': e.reason,
                                   'requests': 0, 'duration_ms': 0, 'body_bytes': 0, 'stories': []}

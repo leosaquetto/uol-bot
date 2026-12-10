@@ -89,6 +89,28 @@ def iso(now):
     return dt.datetime.fromtimestamp(now, dt.timezone.utc).isoformat().replace('+00:00', 'Z')
 
 
+def instagram_accounts(status):
+    """Per-account state written by the monitor; empty for the old single-account status."""
+    accounts = status.get('instagramAccounts')
+    if not isinstance(accounts, dict):
+        return {}
+    return {key: value for key, value in sorted(accounts.items())
+            if isinstance(key, str) and re.fullmatch(r'[a-z]', key) and isinstance(value, dict)}
+
+
+def account_label(account):
+    return 'conta ' + account.upper()
+
+
+def account_summary(status):
+    """Small panel line per account: state, reads and when it last read."""
+    return {key: {'status': value.get('status') if value.get('status') in ('active', 'auth_required') else 'unknown',
+                  'reason': str(value.get('reason') or '')[:48], 'reads': value.get('reads', 0),
+                  'lastSuccessAt': value.get('lastSuccessAt'), 'failedAt': value.get('failedAt'),
+                  'recoveredAt': value.get('recoveredAt')}
+            for key, value in instagram_accounts(status).items()}
+
+
 def story_items(progress):
     """Per-destination Story rows exported by the monitor, or None when it does not export them."""
     items = progress.get('items')
@@ -417,7 +439,24 @@ class Supervisor:
             self.state['pushSettlementExhaustedSeen'] = exhausted
         if settlement.get('status') == 'unresolved' or new_exhaustion:
             add('push_settlement', 'Instagram push: tentativas do sinal terminaram sem confirmar o Story esperado. Nenhum polling foi reativado.')
-        if status.get('sourceStatus') == 'auth_required':
+        accounts = instagram_accounts(status)
+        if len(accounts) > 1:
+            # One alert per fallen account, at once, saying which one fell and which keeps reading.
+            up = [key for key, value in accounts.items() if value.get('status') == 'active']
+            for key, value in accounts.items():
+                if value.get('status') != 'auth_required':
+                    continue
+                fell = ('foi suspensa' if value.get('reason') == 'account_suspended'
+                        else 'pediu verificação (por exemplo, "não sou robô")')
+                follow = ('A ' + ' e a '.join(account_label(item) for item in up) + ' segue lendo os Stories sozinha. '
+                          if up else 'Nenhuma conta está lendo os Stories agora; confira-os à mão. ')
+                add('instagram_auth:' + key, 'Instagram: a ' + account_label(key) + ' ' + fell + '. ' + follow
+                    + 'Resolva no app do Instagram com ela: no próximo aviso do atalho (no máximo a cada 30 min) '
+                    'ela tenta de novo e volta ao revezamento.', True)
+        if status.get('sourceStatus') == 'auth_required' and len(accounts) > 1:
+            add('instagram_auth', 'Instagram: todas as contas que leem os Stories caíram. Nenhum Story é lido até uma '
+                'voltar; confira os Stories à mão.', True)
+        elif status.get('sourceStatus') == 'auth_required':
             if (status.get('lastResult') or {}).get('reason') == 'account_suspended':
                 add('instagram_auth', 'Instagram: a conta que lê os Stories foi suspensa. Nenhum Story é lido até você '
                     'abrir a conta e resolver; confira os Stories à mão.', True)
@@ -606,6 +645,8 @@ class Supervisor:
                     and count >= self.state.get('pushSettlementExhaustedSeen', 0))
         if key in ('instagram_auth', 'instagram_collection'):
             return status.get('sourceStatus') in ('found', 'empty')
+        if key.startswith('instagram_auth:'):
+            return (instagram_accounts(status).get(key.split(':', 1)[1]) or {}).get('status') == 'active'
         if key == 'delivery_backlog':
             progress = status.get('outboxProgress') or {}
             if 'pending' not in progress:
@@ -737,6 +778,10 @@ class Supervisor:
         if key in ('instagram_auth', 'instagram_collection'):
             seen = instant(status.get('lastSuccessAt'))
             return seen if seen is not None and -60 <= now - seen <= 1800 else None
+        if key.startswith('instagram_auth:'):
+            account = instagram_accounts(status).get(key.split(':', 1)[1]) or {}
+            seen = instant(account.get('lastSuccessAt')) if account.get('status') == 'active' else None
+            return seen if seen is not None and -60 <= now - seen <= 1800 else None
         if key in ('code_drift', 'code_drift_unchecked'):
             return instant((self.state.get('codeDrift') or {}).get('checkedAt'))
         if key in ('delivery_backlog', 'push_settlement') or key.startswith('delivery_refused:'):
@@ -756,7 +801,9 @@ class Supervisor:
                 or failed is None or evidence <= failed):
             old.pop('recovery', None)
             return False
-        if key in SINGLE_EVIDENCE or key == 'push_settlement' and self.phone_batch(sources):
+        # One successful read by that very account proves it is back.
+        if (key in SINGLE_EVIDENCE or key.startswith('instagram_auth:')
+                or key == 'push_settlement' and self.phone_batch(sources)):
             return True
         recovery = old.get('recovery') or {}
         checked = instant(recovery.get('lastCheckedAt'))
@@ -853,7 +900,8 @@ class Supervisor:
             self.flush()
         return {'activeIncidents': sum(bool(x.get('active')) for x in previous.values()),
                 'pendingNotices': sum(x['outcome'] == 'pending' for x in self.state['outbox']),
-                'attempts24h': len(self.state['publicationAttempts'])}
+                'attempts24h': len(self.state['publicationAttempts']),
+                'instagramAccounts': account_summary(sources.get('status') or {})}
 
     def flush(self):
         self.recover_reservations()

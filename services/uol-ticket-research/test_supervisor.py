@@ -280,6 +280,38 @@ class SupervisorTests(unittest.TestCase):
         bad['status']['outboxProgress']['lastProgressAt'] = iso(self.now)
         self.assertNotIn('delivery_backlog', self.supervisor.evaluate(bad, self.now))
 
+    def accounts(self, a='active', b='active', b_read=None):
+        status = {'a': {'status': a, 'reads': 3, 'lastSuccessAt': iso(self.now - 600)},
+                  'b': {'status': b, 'reads': 2, 'lastSuccessAt': iso(b_read or self.now - 300)}}
+        return status
+
+    def test_fallen_account_alerts_at_once_by_name_and_recovers_on_its_own_read(self):
+        bad = self.healthy()
+        bad['status']['instagramAccounts'] = self.accounts(b='auth_required')
+        result = self.supervisor.run_once(bad)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('conta B pediu verificação', self.sent[0]['message'])
+        self.assertIn('A conta A segue lendo', self.sent[0]['message'])
+        self.assertNotIn('instagram_auth', self.supervisor.state['incidents'])
+        self.assertEqual(result['instagramAccounts']['b']['status'], 'auth_required')
+        self.assertEqual(result['instagramAccounts']['a']['reads'], 3)
+        self.now += 120
+        good = self.healthy()
+        good['status']['instagramAccounts'] = self.accounts(b_read=self.now)
+        self.supervisor.run_once(good)
+        self.assertIn('Resolvido', ' '.join(str(x.get('message')) for x in self.supervisor.state['outbox']))
+        self.assertFalse(self.supervisor.state['incidents']['instagram_auth:b']['active'])
+
+    def test_all_accounts_down_also_says_no_story_is_read(self):
+        bad = self.healthy()
+        bad['status'].update(sourceStatus='auth_required',
+                             instagramAccounts=self.accounts(a='auth_required', b='auth_required'))
+        self.supervisor.run_once(bad)
+        text = ' | '.join(p['message'] for p in self.sent)
+        self.assertIn('todas as contas', text)
+        self.assertIn('conta A pediu verificação', text)
+        self.assertIn('Nenhuma conta está lendo', text)
+
     def test_existing_backlog_age_is_not_reset_by_supervisor_installation(self):
         bad = self.healthy()
         bad['status']['outboxProgress'] = {'pending': 1, 'oldestPendingEpoch': self.now - 3600,
