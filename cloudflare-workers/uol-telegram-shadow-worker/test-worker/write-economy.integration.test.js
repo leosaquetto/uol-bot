@@ -112,10 +112,14 @@ describe("economia de escritas nas rotas quentes", () => {
     const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-quiet");
     await runInDurableObject(stub, async (instance, state) => {
       instance.env = { ...instance.env, QUIET_HOURS_BRT: "0-6" };
-      const night = Date.parse("2026-12-10T05:00:00.000Z"); // 02h BRT
+      // Datas sempre no futuro: alarme marcado no passado dispara durante o teste.
+      const base = new Date(Date.now() + 2 * 86_400_000);
+      base.setUTCHours(5, 0, 0, 0);
+      const night = base.getTime(); // 02h BRT
+      const at = (hoursUtc, minutes = 0) => night + ((hoursUtc - 5) * 60 + minutes) * 60_000;
       await state.storage.setAlarm(night + 30_000);
       // De dia nada muda.
-      const day = Date.parse("2026-12-10T15:00:00.000Z");
+      const day = at(15);
       await state.storage.setAlarm(day + 30_000);
       expect(await instance.applyQuietCadence({ newOffers: 0 }, day)).toBe(false);
       // Madrugada, sem nada pendente: próximo alarme em 1 h.
@@ -123,10 +127,10 @@ describe("economia de escritas nas rotas quentes", () => {
       expect(await instance.applyQuietCadence({ newOffers: 0 }, night)).toBe(true);
       expect(await state.storage.getAlarm()).toBe(night + 3_600_000);
       // Perto do fim da janela, o alarme cai às 06h em ponto.
-      const late = Date.parse("2026-12-10T08:40:00.000Z");
+      const late = at(8, 40);
       await state.storage.setAlarm(late + 30_000);
       expect(await instance.applyQuietCadence({ newOffers: 0 }, late)).toBe(true);
-      expect(await state.storage.getAlarm()).toBe(Date.parse("2026-12-10T09:00:00.000Z"));
+      expect(await state.storage.getAlarm()).toBe(at(9));
       // Oferta nova: os 30 min seguintes ficam no ritmo de 30 s.
       await state.storage.setAlarm(night + 30_000);
       expect(await instance.applyQuietCadence({ newOffers: 1 }, night)).toBe(false);
