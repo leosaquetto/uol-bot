@@ -136,6 +136,7 @@ import {
   ticketProbeBudget,
 } from "./ticket-soldout-probe.js";
 import { readinessChecksOk } from "./health-contract.js";
+import { quietIntervalSeconds, quietWindow, scanMaxAgeMs } from "./quiet-hours.js";
 import {
   InstagramStoryInbox,
   initializeInstagramStorySchema,
@@ -186,6 +187,12 @@ let publicReadinessCache = {
   expiresAt: 0,
   payload: null,
 };
+
+// Conteúdo de um snapshot sem os carimbos de tempo (chaves terminadas em At ou
+// Ms, em qualquer nível): decide se uma gravação traz informação nova.
+export function runtimeContentSignature(value) {
+  return JSON.stringify(value, (key, item) => (/(At|Ms)$/.test(key) ? undefined : item));
+}
 
 function envNumber(env, name, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   const parsed = Number.parseInt(String(env[name] || ""), 10);
@@ -617,6 +624,10 @@ export class UolTelegramShadow extends DurableObject {
     this.metadataCache = new Map();
     this.instagramWake = new InstagramWakeQueue(this.metadataValue.bind(this), this.setMetadata.bind(this), env);
     this.runtimeSnapshotCache = new Map();
+    // Quando cada chave de metadata foi gravada em disco e o conteúdo (sem carimbos)
+    // gravado de cada snapshot runtime:*. Só memória: zera a cada reinício do DO.
+    this.metadataPersistedAt = new Map();
+    this.runtimeContentPersisted = new Map();
     this.readinessCache = null;
     this.catalogCache = null;
     this.storageContext = new AsyncLocalStorage();
@@ -2034,6 +2045,33 @@ export class UolTelegramShadow extends DurableObject {
       normalized,
     );
     this.metadataCache.set(key, normalized);
+    this.metadataPersistedAt.set(key, Date.now());
+  }
+
+  // Carimbo de tempo: fica na memória e vai ao disco no máximo a cada
+  // RUNTIME_STAMP_PERSIST_SECONDS (padrão 300). 10/12/2026: metade das linhas
+  // gravadas pelo DO eram carimbos regravados a cada ciclo de 30 s. Depois de
+  // um reinício o valor lido do disco pode estar até esse intervalo atrasado.
+  setMetadataLazy(key, value, now = Date.now()) {
+    const normalized = String(value || "");
+    const persistedAt = this.metadataPersistedAt.get(key);
+    const intervalMs = envNumber(this.env, "RUNTIME_STAMP_PERSIST_SECONDS", 300, 0, 3_600) * 1_000;
+    if (persistedAt !== undefined && now - persistedAt < intervalMs) {
+      this.metadataCache.set(key, normalized);
+      return false;
+    }
+    this.setMetadata(key, normalized);
+    return true;
+  }
+
+  // Snapshot runtime:*: conteúdo novo vai ao disco na hora; se só mudaram
+  // carimbos (chaves terminadas em At/Ms), segue a regra de setMetadataLazy.
+  persistRuntimeMetadata(key, snapshot) {
+    const content = runtimeContentSignature(snapshot);
+    const serialized = JSON.stringify(snapshot);
+    if (this.runtimeContentPersisted.get(key) === content) this.setMetadataLazy(key, serialized);
+    else this.setMetadata(key, serialized);
+    this.runtimeContentPersisted.set(key, content);
   }
 
   setMetadataIfChanged(key, value) {
@@ -2079,7 +2117,7 @@ export class UolTelegramShadow extends DurableObject {
 
   setRuntimeSnapshot(name, snapshot) {
     const normalized = snapshot && typeof snapshot === "object" ? snapshot : {};
-    this.setMetadata(`runtime:${name}`, JSON.stringify(normalized));
+    this.persistRuntimeMetadata(`runtime:${name}`, normalized);
     this.runtimeSnapshotCache.set(name, normalized);
   }
 
@@ -2107,7 +2145,7 @@ export class UolTelegramShadow extends DurableObject {
         ? ticketListing
         : {},
     };
-    this.setMetadata("runtime:critical_sources", JSON.stringify(normalized));
+    this.persistRuntimeMetadata("runtime:critical_sources", normalized);
     this.runtimeSnapshotCache.set("critical_sources", normalized);
     this.runtimeSnapshotCache.set("api", normalized.api);
     this.runtimeSnapshotCache.set("ticket_listing", normalized.ticketListing);
@@ -2852,6 +2890,35 @@ export class UolTelegramShadow extends DurableObject {
       generation,
       quarantined,
     };
+  }
+
+  // Madrugada (QUIET_HOURS_BRT, padrão 0-6): sem oferta nos últimos 30 min e sem
+  // entrega recente pendente, o próximo alarme vai para daqui a
+  // QUIET_INTERVAL_SECONDS (padrão 1 h), nunca depois do fim da janela. Se algo
+  // aparecer, o ciclo seguinte volta a 30 s. O rearme de 30 s feito no início do
+  // alarme continua valendo quando este passo falha.
+  async applyQuietCadence(result, nowMs = Date.now()) {
+    if (Number(result?.newOffers || 0) > 0 || Number(result?.mainSent || 0) > 0) {
+      this.lastOfferActivityAt = nowMs;
+    }
+    const window = quietWindow(nowMs, this.env);
+    if (!window.quiet) return false;
+    if (nowMs - Number(this.lastOfferActivityAt || 0) < 30 * 60_000) return false;
+    const recentCutoff = new Date(nowMs - 2 * 3_600_000).toISOString();
+    const pending = this.sqlExec(
+      `SELECT 1 FROM offers
+       WHERE status IN ('delivery_pending', 'partial_delivery') AND first_seen_at >= ?
+       LIMIT 1`,
+      recentCutoff,
+    ).toArray().length;
+    if (pending) return false;
+    const current = await this.ctx.storage.getAlarm();
+    // Um pedido imediato (wake) feito durante o ciclo tem prioridade.
+    if (current != null && current < nowMs + 20_000) return false;
+    const target = Math.min(nowMs + quietIntervalSeconds(this.env) * 1_000, window.endsAt);
+    if (current != null && current >= target) return false;
+    await this.ctx.storage.setAlarm(Math.max(nowMs + 1_000, target));
+    return true;
   }
 
   async ensureAlarm() {
@@ -3714,7 +3781,7 @@ export class UolTelegramShadow extends DurableObject {
         recovered += 1;
       }
       try { this.enqueueOperationalDigest(now); } catch { /* the digest never blocks health */ }
-      this.setMetadata("ops_health_checked_at", nowIso);
+      this.setMetadataLazy("ops_health_checked_at", nowIso);
     } finally {
       // Queue pressure cannot prevent already accepted notification work from
       // advancing. A new incident is retried once capacity is available.
@@ -7791,7 +7858,7 @@ export class UolTelegramShadow extends DurableObject {
       logEvent("warn", "uol_telegram_maintenance", result);
       return result;
     }
-    this.setMetadata("maintenance_periodic_started_at", startedAt.toISOString());
+    this.setMetadataLazy("maintenance_periodic_started_at", startedAt.toISOString());
     const result = {
       ok: true,
       reason: source === "alarm" ? "periodic" : "manual",
@@ -8267,6 +8334,11 @@ export class UolTelegramShadow extends DurableObject {
       logEvent("error", "uol_telegram_maintenance_failed", {
         error: sanitizeError(error),
       });
+    }
+    try {
+      await this.applyQuietCadence(result);
+    } catch (error) {
+      logEvent("warn", "uol_quiet_cadence_failed", { error: sanitizeError(error) });
     }
   }
 
@@ -9497,13 +9569,13 @@ export class UolTelegramShadow extends DurableObject {
       Date.parse(this.runtimeValue("ticket_listing", "lastSuccessAt")),
     ].filter(Number.isFinite);
     const lastScanAt = sourceSuccessTimes.length ? Math.max(...sourceSuccessTimes) : Number.NaN;
-    const scanFresh = Number.isFinite(lastScanAt) &&
-      now - lastScanAt <= Math.max(120_000, intervalSeconds * 6_000);
+    const scanMaxAge = scanMaxAgeMs(now, this.env, Math.max(120_000, intervalSeconds * 6_000));
+    const scanFresh = Number.isFinite(lastScanAt) && now - lastScanAt <= scanMaxAge;
     const lastMaintenanceAt = Date.parse(
       this.runtimeValue("maintenance", "lastCompletedAt", "maintenance_last_completed_at") || "",
     );
     const maintenanceRecentlyCompleted = Number.isFinite(lastMaintenanceAt) &&
-      now - lastMaintenanceAt <= Math.max(120_000, maintenanceIntervalSeconds * 6_000);
+      now - lastMaintenanceAt <= scanMaxAgeMs(now, this.env, Math.max(120_000, maintenanceIntervalSeconds * 6_000));
     const debtLimit = debtCutoff(this.env, now);
     const incidents = this.sqlExec(
       `SELECT
@@ -9696,6 +9768,7 @@ export class UolTelegramShadow extends DurableObject {
       storageReadBudget,
       storageWriteBudget,
       lastScanAt: Number.isFinite(lastScanAt) ? new Date(lastScanAt).toISOString() : "",
+      scanMaxAgeSeconds: Math.ceil(scanMaxAge / 1_000),
       sources: {
         api: publicSourceHealth(this.runtimeSnapshot("api")),
         ticketListing: publicSourceHealth(this.runtimeSnapshot("ticket_listing"), {
