@@ -2736,9 +2736,20 @@ export class UolTelegramShadow extends DurableObject {
     return fetchTicketCodeOffer(code);
   }
 
+  // Hidden (Story-only) campaigns are found only by probing codes, so this is
+  // not optional maintenance: it keeps running while other optional work waits
+  // for the account quota, and stops only near the real daily write limit.
+  // On 10/12/2026 the optional-work guard paused it for 19 h and an Ivete
+  // Sangalo campaign (qde) was never announced.
+  ticketCodeDiscoveryBudgetAllowed() {
+    const usage = this.storageUsageSnapshot();
+    const ceiling = envNumber(this.env, "TICKET_CODE_DISCOVERY_WRITE_CEILING", 95_000, 0, 100_000);
+    return usage.primaryAllowed !== false && Number(usage.accountRowsWritten || 0) < ceiling;
+  }
+
   scheduleTicketCodeDiscovery() {
     if (this.env.TICKET_CODE_DISCOVERY_ENABLED !== "true" ||
-        !this.storageUsageSnapshot().maintenanceAllowed || !this.metadataValue("initialized_at")) return;
+        !this.ticketCodeDiscoveryBudgetAllowed() || !this.metadataValue("initialized_at")) return;
     if (this.ticketCodeDiscoveryInFlight) return this.ticketCodeDiscoveryInFlight;
     const previous = this.runtimeSnapshot("ticket_code_discovery");
     const anchors = [...(this.runtimeSnapshot("api").codeAnchors || []),

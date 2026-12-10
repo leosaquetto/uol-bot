@@ -115,4 +115,30 @@ describe('public hidden ticket discovery', () => {
       expect(snapshot.entries.pPS.resolvedFingerprint).toBe('durable-fingerprint');
     });
   });
+  it('keeps probing hidden codes while optional work waits for the account quota', async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName('hidden-tickets-quota-guard');
+    await runInDurableObject(stub, async instance => {
+      instance.env = { ...instance.env, TICKET_CODE_DISCOVERY_ENABLED: 'true' };
+      instance.setMetadata('initialized_at', new Date().toISOString());
+      instance.setRuntimeSnapshot('api', { codeAnchors: ['qa2','qa4'].map(code => ({ link: `${origin}/retail/${code}-offer` })) });
+      let requests = 0;
+      instance.fetchTicketCode = async () => { requests++; return { status: 'absent', requests: 1 }; };
+      // 10/12/2026: the account passed 80k writes, so optional work was deferred.
+      const real = instance.storageUsageSnapshot.bind(instance);
+      let accountRowsWritten = 88_156;
+      instance.storageUsageSnapshot = () => ({ ...real(), maintenanceAllowed: false, optionalWorkDeferred: true,
+        writeMaintenanceAllowed: false, primaryAllowed: true, accountRowsWritten });
+      await instance.scheduleTicketCodeDiscovery();
+      expect(requests).toBeGreaterThan(0);
+      // Near the real daily limit it stops, so deliveries keep their headroom.
+      const snapshot = instance.runtimeSnapshot('ticket_code_discovery');
+      snapshot.nextAt = 0;
+      for (const entry of Object.values(snapshot.entries || {})) entry.nextAt = 0;
+      instance.setRuntimeSnapshot('ticket_code_discovery', snapshot);
+      const before = requests;
+      accountRowsWritten = 95_000;
+      await instance.scheduleTicketCodeDiscovery();
+      expect(requests).toBe(before);
+    });
+  });
 });
