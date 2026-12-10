@@ -47,6 +47,7 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - Os outros warnings (fontes, API oscilando, webhook, fila) vão num **resumo diário às 09:00 BRT**. A lista é configurável por `OPS_DIGEST_KINDS` (`none` manda todos na hora).
 - O texto do aviso é montado no envio: resumo fixo, título da oferta e ação. Nunca use `incidents.details` no aviso, porque pode conter erro bruto do provedor.
 - Alerta novo precisa de tolerância maior que o tempo normal do fluxo; senão ele vira alarme que se resolve sozinho.
+- Supervisor da Oracle e monitor da gcp-box seguem a mesma regra desde 10/12/2026: na hora só o que pede ação (lista em `IMMEDIATE_PREFIXES`), um aviso por episódio, o resto no resumo das 09h (`services/uol-ticket-research/INSTAGRAM-MONITOR.md`).
 
 ## Onde ver o estado (admin, token em `~/.config/uol-ticket-research/shadow-admin-token`)
 

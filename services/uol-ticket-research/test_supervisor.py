@@ -26,6 +26,22 @@ class SupervisorTests(unittest.TestCase):
             {'name': 'analytics-read', 'expiresAt': '2026-11-09T00:00:00Z'}]}
         self.supervisor = Supervisor(self.root, self.config, clock=lambda: self.now,
             sender=lambda packet: self.sent.append(dict(packet)) or {'outcome': 'accepted'})
+        # The daily digest is tested on its own; here it already went out today.
+        self.supervisor.state['digestDay'] = iso(NOW)[:10]
+        self.digested = []
+        self.spy()
+
+    def spy(self):
+        # Records every line sent to the daily digest, in order, before it is grouped.
+        original = self.supervisor.collect_digest
+        self.supervisor.collect_digest = lambda lines, now: (self.digested.extend(lines), original(lines, now))
+
+    def messages(self):
+        # Immediate notices plus digest lines (the summary message itself is not counted twice).
+        return [p['message'] for p in self.sent if p.get('title') != 'UOL: resumo do dia (Oracle)'] + self.digested
+
+    def count(self):
+        return len(self.messages())
 
     def healthy(self):
         return {'units': {x: 'active' for x in SERVICES},
@@ -41,6 +57,7 @@ class SupervisorTests(unittest.TestCase):
     def resume(self, sender=None):
         self.supervisor = Supervisor(self.root, self.config, clock=lambda: self.now,
             sender=sender or (lambda packet: self.sent.append(dict(packet)) or {'outcome': 'accepted'}))
+        self.spy()
 
     def recover(self, sources):
         # Different source observations over five uninterrupted minutes.
@@ -60,14 +77,14 @@ class SupervisorTests(unittest.TestCase):
         bad = self.healthy()
         bad['status']['sourceStatus'] = 'auth_required'
         self.supervisor.run_once(bad)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.now += 120
         self.resume()
         self.supervisor.run_once(bad)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.recover(self.healthy())
-        self.assertEqual(len(self.sent), 2)
-        self.assertIn('RECUPERADO', self.sent[-1]['message'])
+        self.assertEqual(self.count(), 2)
+        self.assertIn('Resolvido', self.sent[-1]['message'])
 
     def test_suspended_account_gets_a_specific_critical_alert(self):
         bad = self.healthy()
@@ -117,11 +134,11 @@ class SupervisorTests(unittest.TestCase):
         bad['push'].update(diagnosticsStatus='available', diagnostics={
             'frames_rejected_channel': {'count': 1, 'lastEpoch': self.now}})
         self.supervisor.run_once(bad)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.now += 120
         self.resume()
         self.supervisor.run_once(bad)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.now += 1801
         self.supervisor.state['lastRunAt'] = iso(self.now - 120)
         quiet = self.healthy()
@@ -131,7 +148,7 @@ class SupervisorTests(unittest.TestCase):
         for name in ('notifications_persisted', 'ack_sent', 'notifications_signalled'):
             quiet['push']['diagnostics'][name] = {'count': 1, 'lastEpoch': self.now}
         self.recover(quiet)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
         self.assertFalse(self.supervisor.state['incidents']['push_rejections']['active'])
 
     def test_push_rejection_requires_known_recent_counter_and_recovery_evidence(self):
@@ -153,39 +170,39 @@ class SupervisorTests(unittest.TestCase):
         sources = self.healthy()
         sources['status']['pushSettlement'] = {'status': 'unresolved', 'exhaustedBatches': 1}
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.resume()
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         for settlement in ({}, {'status': 'pending'}, {'status': 'generic_uncertain'}):
             sources['status']['pushSettlement'] = settlement
             self.supervisor.run_once(sources)
             self.assertTrue(self.supervisor.state['incidents']['push_settlement']['active'])
         sources['status']['pushSettlement'] = {'status': 'matched_exact', 'exhaustedBatches': 1}
         self.recover(sources)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
         self.assertFalse(self.supervisor.state['incidents']['push_settlement']['active'])
 
     def test_exhaustion_counter_catches_failure_overwritten_before_supervisor_run(self):
         sources = self.healthy()
         sources['status']['pushSettlement'] = {'status': 'pending', 'exhaustedBatches': 1}
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.assertEqual(self.supervisor.state['pushSettlementExhaustedSeen'], 1)
         self.resume()
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.assertTrue(self.supervisor.state['incidents']['push_settlement']['active'])
         sources['status']['pushSettlement'] = {'status': 'matched_exact', 'exhaustedBatches': 1}
         self.recover(sources)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
         # Both failure and later success may happen between two observations.
         sources['status']['pushSettlement']['exhaustedBatches'] = 2
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.count(), 3)
         self.assertTrue(self.supervisor.state['incidents']['push_settlement']['active'])
         self.recover(sources)
-        self.assertEqual(len(self.sent), 4)
+        self.assertEqual(self.count(), 4)
         self.assertFalse(self.supervisor.state['incidents']['push_settlement']['active'])
 
     def test_rejection_recovery_does_not_wait_for_or_expire_with_alert_window(self):
@@ -194,14 +211,14 @@ class SupervisorTests(unittest.TestCase):
         sources['push'].update(diagnosticsStatus='available', diagnostics={
             'frames_rejected_json': {'count': 1, 'lastEpoch': failure_at}})
         self.supervisor.run_once(sources)
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
         self.now += 10
         sources['push']['observedEpoch'] = self.now
         for name in ('notifications_persisted', 'ack_sent', 'notifications_signalled'):
             sources['push']['diagnostics'][name] = {'count': 1, 'lastEpoch': self.now}
         self.assertNotIn('push_rejections', self.supervisor.evaluate(sources, self.now))
         self.recover(sources)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
         self.now = failure_at + 1920
         sources['push']['observedEpoch'] = self.now
         self.resume()
@@ -226,7 +243,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertFalse(self.supervisor.can_recover('push_rejections', sources, self.now))
         diagnostics['notifications_persisted']['lastEpoch'] = self.now
         self.recover(sources)
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
         self.assertFalse(self.supervisor.state['incidents']['push_rejections']['active'])
 
     def test_unknown_collection_is_not_treated_as_empty_story_weekend(self):
@@ -338,14 +355,44 @@ class SupervisorTests(unittest.TestCase):
 
     def test_credential_escalation_has_no_false_recovery(self):
         expiry = dt.datetime(2026, 11, 9, tzinfo=dt.timezone.utc).timestamp()
-        # The third notice is the daily reminder of a problem that is still open, not a recovery.
+        # 7d goes to the digest; 48h alerts at once; the third notice is the daily reminder of a problem that is still open, not a recovery.
         for remaining, key, notices in [(7 * 86400, '7d', 1), (48 * 3600, '48h', 2), (0, 'expired', 3)]:
             self.now = expiry - remaining
             self.supervisor.state['lastRunAt'] = iso(self.now - 120)
             self.supervisor.run_once(self.healthy())
             self.assertIn('credential:analytics-read:' + key, self.supervisor.state['incidents'])
-            self.assertNotIn('RECUPERADO', self.sent[-1]['message'])
-            self.assertEqual(len(self.sent), notices)
+            self.assertFalse(any('Resolvido' in m or 'Fechou' in m for m in self.messages()))
+            self.assertEqual(self.count(), notices)
+
+    def test_quota_and_metrics_go_to_the_daily_summary_not_the_phone(self):
+        # 09/12: quota attention, deferral and stale metrics sent five notices in two hours.
+        self.supervisor.state['startedAt'] = iso(self.now - 7200)
+        bad = self.healthy()
+        bad['usage'] = {'lastSample': {'observedAt': iso(self.now - 3600), 'day': iso(self.now)[:10]},
+                        'lastPublishedAt': iso(self.now - 3600), 'lastOutcome': 'published'}
+        self.supervisor.run_once(bad)
+        self.assertIn('metrics_stale', self.supervisor.state['incidents'])
+        self.assertFalse(self.sent)
+        self.recover(self.healthy())
+        self.assertFalse(self.sent)
+        self.now += 86400
+        self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+        self.supervisor.run_once(self.healthy())
+        self.assertEqual(len(self.sent), 1)
+        summary = self.sent[0]
+        self.assertEqual(summary['title'], 'UOL: resumo do dia (Oracle)')
+        self.assertFalse(summary['critical'])
+        self.assertIn('Nas últimas 24 h:\n• Abriu: Cloudflare: métricas essenciais', summary['message'])
+        self.assertIn('• Fechou: Cloudflare: métricas essenciais', summary['message'])
+        self.assertEqual(self.supervisor.state['digest'], [])
+        # Once a day, and nothing when there is nothing to say.
+        self.now += 3600
+        self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+        self.supervisor.run_once(self.healthy())
+        self.now += 86400
+        self.supervisor.state['lastRunAt'] = iso(self.now - 120)
+        self.supervisor.run_once(self.healthy())
+        self.assertEqual(len(self.sent), 1)
 
     def tick(self, sources, hours=0):
         self.now += hours * 3600 + 120
@@ -363,10 +410,11 @@ class SupervisorTests(unittest.TestCase):
         self.tick(sources)
         self.assertFalse(self.sent)
         self.tick(sources, hours=2)
-        self.assertIn('iPhone não dispara há mais de 72 horas', self.sent[-1]['message'])
+        self.assertIn('iPhone não dispara há mais de 72 horas', self.digested[-1])
+        self.assertFalse(self.sent)
         sources['push']['signals']['lastPhoneEpoch'] = self.now + 60
         self.tick(sources)
-        self.assertIn('RECUPERADO: phone_silent', self.sent[-1]['message'])
+        self.assertTrue(self.digested[-1].startswith('Fechou: Stories: o aviso do iPhone'))
 
     def test_phone_only_signals_never_count_as_server_stories(self):
         path = self.root / 'push.sqlite'
@@ -390,7 +438,7 @@ class SupervisorTests(unittest.TestCase):
         sources['push']['signals'] = {'lastPhoneEpoch': self.now, 'serverStories': 1}
         self.tick(sources)
         self.tick(sources)
-        self.assertEqual(sum('sem depender do iPhone' in x['message'] for x in self.sent), 1)
+        self.assertEqual(sum('sem depender do iPhone' in x for x in self.messages()), 1)
 
     def test_exhausted_batch_closes_after_a_later_phone_batch(self):
         self.supervisor.state['incidents']['push_settlement'] = {'message': 'm', 'critical': False, 'active': True,
@@ -414,8 +462,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertTrue(self.supervisor.state['incidents']['push_rejections']['active'])
         self.tick(sources, hours=25)
         self.assertFalse(self.supervisor.state['incidents']['push_rejections']['active'])
-        self.assertIn('ENCERRADO', self.sent[-1]['message'])
-        self.assertIn('não comprova', self.sent[-1]['message'])
+        self.assertIn('Fechou: o receptor do servidor está há 7 dias sem novos descartes.', self.sent[-1]['message'])
 
     def test_push_summary_reports_phone_and_server_signals(self):
         path = self.root / 'push.sqlite'
@@ -442,19 +489,21 @@ class SupervisorTests(unittest.TestCase):
             bad['usage']['lastPublishedAt'] = iso(self.now)
             self.supervisor.state['lastRunAt'] = iso(self.now - 120)
             self.supervisor.run_once(bad)
-            self.assertEqual(len(self.sent), expected, hours)
-        self.assertIn('AINDA ABERTO desde 2026-10-10', self.sent[-1]['message'])
+            self.assertEqual(self.count(), expected, hours)
+        self.assertIn('Continua desde 2026-10-10', self.sent[-1]['message'])
 
     def test_open_problem_without_recovery_proof_is_repeated_too(self):
         # Production on 30/11: two incidents from October stayed active, silent, with no current signal.
         self.supervisor.state['incidents']['push_settlement'] = {'message': 'Sinal sem confirmação.', 'critical': False,
             'active': True, 'openedAt': iso(self.now - 40 * 86400)}
-        for hours, expected in [(0, 1), (1, 1), (24, 2)]:
+        # Not urgent: it shows up in the next daily summary as still open, never as a separate notice.
+        for hours, expected in [(0, 0), (1, 0), (24, 1)]:
             self.now += hours * 3600
             self.supervisor.state['lastRunAt'] = iso(self.now - 120)
             self.supervisor.run_once(self.healthy())
             self.assertEqual(len(self.sent), expected, hours)
-        self.assertIn('SEM CONFIRMAÇÃO DE RECUPERAÇÃO', self.sent[0]['message'])
+        self.assertEqual(self.sent[0]['title'], 'UOL: resumo do dia (Oracle)')
+        self.assertIn('Ainda aberto (nada a fazer agora):\n• Sinal sem confirmação.', self.sent[0]['message'])
 
     def test_publish_uses_the_private_bridge_envelope(self):
         seen = {}
@@ -541,11 +590,11 @@ class SupervisorTests(unittest.TestCase):
         self.now += 601
         self.resume()
         self.supervisor.run_once(self.healthy())
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn('causa', self.sent[-1]['message'])
+        self.assertEqual(self.count(), 1)
+        self.assertIn('ficou parada', self.digested[-1])
         self.now += 120
         self.supervisor.run_once(self.healthy())
-        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.count(), 1)
 
     def test_ten_flaps_and_restarts_keep_one_episode_until_stable_recovery(self):
         for _ in range(10):
@@ -587,7 +636,7 @@ class SupervisorTests(unittest.TestCase):
         self.now += 60
         self.supervisor.run_once(self.healthy())
         self.assertFalse(incident['active'])
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.count(), 2)
 
     def test_recovery_gap_and_missing_evidence_reset_the_window(self):
         bad = self.healthy()
@@ -732,22 +781,23 @@ class SupervisorTests(unittest.TestCase):
             'Stories: WhatsApp recusou o Story qc5-2-ingressos-10-12-vibra-so-paulo-sp (HTTP 400) e o Worker não '
             'tenta de novo. Já saiu no Telegram, Canal 2 e Discord. Conferir o serviço desse destino na Oracle.')
         self.supervisor.run_once(sources)
-        self.assertEqual(sum('recusou' in packet['message'] for packet in self.sent), 1)
-        self.assertFalse(any('parado' in packet['message'] for packet in self.sent))
+        self.assertEqual(sum('recusou' in line for line in self.messages()), 1)
+        self.assertFalse(any('parado' in line for line in self.messages()))
 
     def test_refused_story_closes_only_after_it_leaves_the_export(self):
         sources = self.healthy()
         sources['status']['outboxProgress'] = {'pending': 1, 'lastProgressAt': iso(self.now),
             'items': [self.story_item({'status': 'held', 'error': 'retry_limit_reached'})]}
         self.supervisor.run_once(sources)
-        self.assertIn('tentativas esgotadas', self.sent[0]['message'])
+        self.assertIn('tentativas esgotadas', self.digested[0])
         sources['status']['outboxProgress'] = {'pending': 0}
         self.recover(sources)
         self.assertTrue(self.supervisor.state['incidents']['delivery_refused:4048585856841455228']['active'])
         sources['status']['outboxProgress'] = {'pending': 0, 'items': []}
         self.recover(sources)
         self.assertFalse(self.supervisor.state['incidents']['delivery_refused:4048585856841455228']['active'])
-        self.assertIn('ENCERRADO: o Story recusado saiu da fila', self.sent[-1]['message'])
+        self.assertIn('Fechou: o Story recusado saiu da fila', self.digested[-1])
+        self.assertFalse(self.sent)
 
     def test_waiting_destination_is_named_in_the_backlog_alert(self):
         sources = self.healthy()
@@ -787,7 +837,8 @@ class SupervisorTests(unittest.TestCase):
         self.now += 86400
         self.supervisor.update_drift(self.now, fetch, sources)
         self.supervisor.run_once(self.healthy())
-        self.assertIn('RESOLVIDO', self.sent[-1]['message'])
+        self.assertIn('Fechou: o código instalado na Oracle voltou a ser igual ao main.', self.sent[-1]['message'])
+        self.assertEqual(self.sent[-1]['title'], 'UOL: resumo do dia (Oracle)')
 
     def test_drift_fetch_failure_retries_hourly_and_warns_after_three_days(self):
         calls = []

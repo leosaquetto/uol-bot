@@ -28,6 +28,13 @@ REJECTION_QUIET_SECONDS = 7 * 86400
 # Sparse sources: one observation newer than the failure is the whole evidence.
 SINGLE_EVIDENCE = ('phone_silent', 'push_rejections', 'code_drift', 'code_drift_unchecked')
 MAX_ATTEMPTS = 20
+# Avisos na hora só para o que pede ação do dono ou impede entrega (dono, 10/12/2026: "acho eles chatíssimos").
+# O resto (métricas, cota, Story recusado, coletas do Instagram, código diferente do main) vai num resumo diário
+# às DIGEST_HOUR_UTC (09h BRT), com o que abriu, o que fechou e o que continua aberto.
+IMMEDIATE_PREFIXES = ('service:', 'monitor_loop', 'push_blocked', 'instagram_auth', 'delivery_backlog',
+                      'capacity:', 'oracle_disk', 'credential:')
+DIGEST_HOUR_UTC = 12
+DIGEST_MAX_LINES = 40
 RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
 RECOVERY_SECONDS = 300
@@ -249,9 +256,10 @@ def publish(payload, destination):
         def redirect_request(self, *args, **kwargs):
             return None
     body = ''.join(char for char in payload['message'] if char == '\n' or char.isprintable())[:3000]
-    envelope = {'id': 'uol-supervisor-' + payload['id'], 'source': 'saquettoos', 'title': 'UOL - supervisao',
+    title = payload.get('title') or 'UOL - supervisao'
+    envelope = {'id': 'uol-supervisor-' + payload['id'], 'source': 'saquettoos', 'title': title,
                 'body': body, 'route': 'saquettoOS://home'}
-    message = {'topic': destination['topic'], 'title': 'UOL - supervisao',
+    message = {'topic': destination['topic'], 'title': title,
                'priority': 4 if payload['critical'] else 3,
                'message': json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))}
     headers = {'Content-Type': 'application/json', 'User-Agent': 'UOLOperations/1.0'}
@@ -645,16 +653,40 @@ class Supervisor:
                                         for entry in self.config.get('credentialExpiries', []))
         return False
 
-    def queue(self, changes, now):
+    def collect_digest(self, lines, now):
+        """Accumulate non-urgent lines; once a day after DIGEST_HOUR_UTC queue one summary, if there is anything."""
+        pending = self.state.setdefault('digest', [])
+        pending.extend(lines)
+        del pending[:-DIGEST_MAX_LINES]
+        moment = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        day = moment.strftime('%Y-%m-%d')
+        if moment.hour < DIGEST_HOUR_UTC or self.state.get('digestDay') == day:
+            return
+        self.state['digestDay'] = day
+        still = [str(item.get('message', key))[:160] for key, item in self.state['incidents'].items()
+                 if item.get('active') and not (item.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES))]
+        if not pending and not still:
+            return
+        summary = []
+        if pending:
+            summary.append('Nas últimas 24 h:')
+            summary.extend('• ' + line for line in dict.fromkeys(pending))
+        if still:
+            summary.append('Ainda aberto (nada a fazer agora):')
+            summary.extend('• ' + line for line in still[:10])
+        self.queue([(line, False) for line in summary], now, title='UOL: resumo do dia (Oracle)')
+        self.state['digest'] = []
+
+    def queue(self, changes, now, title='UOL - supervisao'):
         self.recover_reservations()
         if not changes:
             return
         # One bounded message per run; each line is generated from fixed labels.
         lines = [line for line, _ in changes]
-        message = ('UOL — supervisão\n' + '\n'.join(lines))[:1800]
+        message = '\n'.join(lines)[:1800]
         while len(message.encode('utf-8')) > 3500:
             message = message[:-1]
-        self.state['outbox'].append({'id': uuid.uuid4().hex, 'message': message,
+        self.state['outbox'].append({'id': uuid.uuid4().hex, 'message': message, 'title': title,
             'critical': any(priority for _, priority in changes), 'createdAt': iso(now),
             'due': now, 'attempts': 0, 'outcome': 'pending'})
         if len(self.state['outbox']) > MAX_OUTBOX:
@@ -743,10 +775,10 @@ class Supervisor:
         now = self.clock()
         sources = sources if sources is not None else self.collect()
         issues = self.evaluate(sources, now)
-        changes = []
+        changes, digest = [], []
         previous_run = instant(self.state.get('lastRunAt'))
         if previous_run is not None and now - previous_run > 600:
-            changes.append(('Supervisão retomada após intervalo sem execução; causa da interrupção não determinada.', True))
+            digest.append('A supervisão ficou parada por um tempo e voltou.')
         previous = self.state['incidents']
         for key, issue in issues.items():
             old = previous.get(key, {})
@@ -759,20 +791,23 @@ class Supervisor:
                     old = dict(sibling)
                     sibling.update(active=False, recoveredAt=iso(now), supersededBy=key)
                     previous[key] = old
+            immediate = issue['critical'] and key.startswith(IMMEDIATE_PREFIXES)
             if not old.get('active'):
-                changes.append(('ALERTA: ' + issue['message'], issue['critical']))
+                if immediate:
+                    changes.append((issue['message'], True))
+                else:
+                    digest.append('Abriu: ' + issue['message'])
                 old = previous[key] = {**issue, 'active': True, 'openedAt': iso(now),
                                        'lastNoticeAt': iso(now), 'criticalQueued': bool(issue['critical'])}
             else:
                 # Legacy active incidents already produced their initial alert.
                 old.setdefault('criticalQueued', bool(old.get('critical')))
                 noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
-                if issue['critical'] and not old['criticalQueued']:
-                    changes.append(('ALERTA: ' + issue['message'], True))
+                if immediate and not old['criticalQueued']:
+                    changes.append((issue['message'], True))
                     old.update(criticalQueued=True, lastNoticeAt=iso(now))
-                elif noticed is not None and now - noticed >= REMINDER_SECONDS:
-                    changes.append(('AINDA ABERTO desde ' + str(old.get('openedAt', ''))[:10] + ': ' + issue['message'],
-                                    issue['critical']))
+                elif immediate and noticed is not None and now - noticed >= REMINDER_SECONDS:
+                    changes.append(('Continua desde ' + str(old.get('openedAt', ''))[:10] + ': ' + issue['message'], True))
                     old['lastNoticeAt'] = iso(now)
                 old.update(issue)
             old['lastFailureAt'] = iso(now)
@@ -782,25 +817,27 @@ class Supervisor:
                 if not self.stable_recovery(old, key, sources, now):
                     # The condition stopped showing but nothing proved it recovered: it is still open.
                     noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
-                    if not old.get('recovery') and noticed is not None and now - noticed >= REMINDER_SECONDS:
-                        changes.append(('SEM CONFIRMAÇÃO DE RECUPERAÇÃO desde ' + str(old.get('openedAt', ''))[:10] + ': '
-                                        + str(old.get('message', key))[:200], bool(old.get('critical'))))
+                    if (old.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES) and not old.get('recovery')
+                            and noticed is not None and now - noticed >= REMINDER_SECONDS):
+                        changes.append(('Sem confirmação de que resolveu, desde ' + str(old.get('openedAt', ''))[:10] + ': '
+                                        + str(old.get('message', key))[:200], True))
                         old['lastNoticeAt'] = iso(now)
                     continue
                 if key.startswith('delivery_refused:'):
-                    changes.append(('ENCERRADO: o Story recusado saiu da fila do monitor (entregue ou expirado).', False))
+                    digest.append('Fechou: o Story recusado saiu da fila do monitor (entregue ou expirado).')
                 elif key == 'code_drift':
-                    changes.append(('RESOLVIDO: o código instalado na Oracle voltou a ser igual ao main.', False))
+                    digest.append('Fechou: o código instalado na Oracle voltou a ser igual ao main.')
                 elif key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
-                    changes.append(('ENCERRADO: o receptor do servidor está há 7 dias sem novos descartes. Isso não '
-                                    'comprova que ele receba Stories.', False))
+                    digest.append('Fechou: o receptor do servidor está há 7 dias sem novos descartes.')
+                elif old.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES):
+                    changes.append(('Resolvido: ' + str(old.get('message', key))[:200], True))
                 else:
-                    changes.append(('RECUPERADO: ' + key.split(':', 1)[0] + ' voltou a apresentar evidência de funcionamento.', True))
+                    digest.append('Fechou: ' + str(old.get('message', key))[:200])
                 old.update(active=False, recoveredAt=iso(now))
         # First proof that the server receiver delivers a Story on its own.
         served = (sources.get('push', {}).get('signals') or {}).get('serverStories')
         if type(served) is int and served > self.state.get('nativeStoriesSeen', 0):
-            changes.append(('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.', True))
+            digest.append('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.')
             self.state['nativeStoriesSeen'] = served
         self.state.pop('serverStoriesSeen', None)  # counted phone hints by mistake on 30/11
         # Retain only current incidents and recent recoveries; the notification
@@ -808,6 +845,7 @@ class Supervisor:
         self.state['incidents'] = {key: value for key, value in previous.items()
             if value.get('active') or now - (instant(value.get('recoveredAt')) or now) < 30 * 86400}
         self.queue(changes, now)
+        self.collect_digest(digest, now)
         self.state['lastRunAt'] = iso(now)
         self.state['publicationAttempts'] = [x for x in self.state['publicationAttempts'] if x > now - 86400]
         self.save()
