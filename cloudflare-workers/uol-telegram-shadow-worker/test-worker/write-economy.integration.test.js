@@ -68,4 +68,77 @@ describe("economia de escritas nas rotas quentes", () => {
       expect(probe.rowsRead).toBeLessThanOrEqual(245);
     });
   });
+  it("carimbo sem conteúdo novo fica na memória e vai ao disco a cada 5 min", async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-stamps");
+    await runInDurableObject(stub, async (instance) => {
+      const realNow = Date.now;
+      let clock = Date.parse("2026-12-10T15:00:00.000Z");
+      Date.now = () => clock;
+      try {
+        const writes = (action) => {
+          const before = instance.storageUsage.rowsWritten;
+          action();
+          return instance.storageUsage.rowsWritten - before;
+        };
+        const snapshot = (minute, cards = ["a"]) => ({ api: { lastSuccessAt: new Date(clock).toISOString(),
+          lastElapsedMs: 100 + minute, failureStreak: 0, cards } });
+        // Primeira gravação depois de um reinício vai ao disco.
+        expect(writes(() => instance.setCriticalSourceSnapshot(snapshot(0)))).toBeGreaterThan(0);
+        expect(writes(() => instance.setMetadataLazy("ops_health_checked_at", new Date(clock).toISOString()))).toBeGreaterThan(0);
+        // Ciclos de 30 s com o mesmo conteúdo: só a memória muda, nada no disco.
+        let quiet = 0;
+        for (let step = 1; step < 10; step += 1) {
+          clock += 30_000;
+          quiet += writes(() => instance.setCriticalSourceSnapshot(snapshot(step)));
+          quiet += writes(() => instance.setMetadataLazy("ops_health_checked_at", new Date(clock).toISOString()));
+        }
+        expect(quiet).toBe(0);
+        expect(instance.runtimeValue("api", "lastSuccessAt")).toBe(new Date(clock).toISOString());
+        // Conteúdo novo vai na hora.
+        clock += 30_000;
+        expect(writes(() => instance.setCriticalSourceSnapshot(snapshot(11, ["a", "b"])))).toBeGreaterThan(0);
+        // Passados 5 min sem conteúdo novo, o carimbo é regravado uma vez.
+        clock += 5 * 60_000;
+        expect(writes(() => instance.setCriticalSourceSnapshot(snapshot(12, ["a", "b"])))).toBeGreaterThan(0);
+        clock += 30_000;
+        expect(writes(() => instance.setCriticalSourceSnapshot(snapshot(13, ["a", "b"])))).toBe(0);
+      } finally {
+        Date.now = realNow;
+      }
+    });
+  });
+
+  it("madrugada estica o alarme para 1 h só sem oferta recente e sem entrega pendente", async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-quiet");
+    await runInDurableObject(stub, async (instance, state) => {
+      const night = Date.parse("2026-12-10T05:00:00.000Z"); // 02h BRT
+      await state.storage.setAlarm(night + 30_000);
+      // De dia nada muda.
+      const day = Date.parse("2026-12-10T15:00:00.000Z");
+      await state.storage.setAlarm(day + 30_000);
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, day)).toBe(false);
+      // Madrugada, sem nada pendente: próximo alarme em 1 h.
+      await state.storage.setAlarm(night + 30_000);
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, night)).toBe(true);
+      expect(await state.storage.getAlarm()).toBe(night + 3_600_000);
+      // Perto do fim da janela, o alarme cai às 06h em ponto.
+      const late = Date.parse("2026-12-10T08:40:00.000Z");
+      await state.storage.setAlarm(late + 30_000);
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, late)).toBe(true);
+      expect(await state.storage.getAlarm()).toBe(Date.parse("2026-12-10T09:00:00.000Z"));
+      // Oferta nova: os 30 min seguintes ficam no ritmo de 30 s.
+      await state.storage.setAlarm(night + 30_000);
+      expect(await instance.applyQuietCadence({ newOffers: 1 }, night)).toBe(false);
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, night + 10 * 60_000)).toBe(false);
+      // Entrega recente pendente também segura o ritmo rápido.
+      instance.lastOfferActivityAt = 0;
+      instance.insertCard(card(1), new Date(night - 60_000).toISOString(), "delivery_pending");
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, night)).toBe(false);
+      // Pedido imediato (wake) não é adiado.
+      state.storage.sql.exec("UPDATE offers SET status = 'delivered'");
+      await state.storage.setAlarm(night + 250);
+      expect(await instance.applyQuietCadence({ newOffers: 0 }, night)).toBe(false);
+      await state.storage.deleteAlarm();
+    });
+  });
 });
