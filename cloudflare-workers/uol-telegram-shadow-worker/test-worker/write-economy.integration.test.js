@@ -190,4 +190,32 @@ describe("economia de escritas nas rotas quentes", () => {
       expect(upsert("c")).toBe(1);
     });
   });
+
+  it("versão nova antecipa um ciclo quando o próximo alarme está longe (madrugada)", async () => {
+    const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-version-cycle");
+    await runInDurableObject(stub, async (instance, state) => {
+      const hour = () => Date.now() + 3_600_000;
+      // Mesma versão: o alarme de 1 h da madrugada fica como está.
+      instance.env = { ...instance.env, WORKER_VERSION: { id: "versao-a" } };
+      instance.storageUsage.primaryLastVersionId = "versao-a";
+      let alarm = hour();
+      await state.storage.setAlarm(alarm);
+      await instance.ensureAlarm();
+      expect(await state.storage.getAlarm()).toBe(alarm);
+      // Deploy de outra versão: o próximo ciclo vem em segundos, não em 1 h.
+      instance.env = { ...instance.env, WORKER_VERSION: { id: "versao-b" } };
+      const before = Date.now();
+      await instance.ensureAlarm();
+      const pulled = await state.storage.getAlarm();
+      await state.storage.deleteAlarm();
+      expect(pulled).toBeGreaterThanOrEqual(before);
+      expect(pulled).toBeLessThanOrEqual(Date.now() + 2_000);
+      // Só uma vez por instância: o ritmo lento volta a valer depois.
+      alarm = hour();
+      await state.storage.setAlarm(alarm);
+      await instance.ensureAlarm();
+      expect(await state.storage.getAlarm()).toBe(alarm);
+      await state.storage.deleteAlarm();
+    });
+  });
 });

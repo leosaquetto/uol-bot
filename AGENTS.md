@@ -17,6 +17,7 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - O release publica o HEAD do `main` inteiro. Se outra sessão mesclou depois de você, um único release leva os dois PRs. Antes de rodar, confira `npx wrangler deployments list` e o quadro, para não haver dois releases ao mesmo tempo.
 - A verificação pós-deploy espera até 10 min enquanto o único erro for a versão nova propagando (`UOL_VERIFY_PROPAGATION_SECONDS`, padrão 600); os outros erros têm 30 tentativas de 5 s. Se ainda assim falhar com `version_metadata_mismatch`, rode de novo só a verificação: `EXPECTED_VERSION_ID=<versão> EXPECTED_DELIVERY_MODE=live npm run postdeploy:check`.
 - O monitor da gcp-box (`ops/gcp-ready-monitor`) só avisa `version_mismatch` se durar mais de 15 min, mesmo junto de pendências da versão anterior; falha do próprio Worker (varredura ou alarme parados, HTTP) avisa na hora. Mudou `ready-alert.py`? Reinstale com `ops/gcp-ready-monitor/install.sh <ntfy.json>`.
+- De madrugada (00h–06h BRT) o ciclo principal roda de hora em hora. A primeira leitura do `/readyz` numa versão nova antecipa um ciclo para daqui a 1 s, uma vez por instância (`versionCycleDue`), para a verificação pós-deploy não esperar até 1 h.
 - Mudanças só em `scripts/`, testes ou docs não precisam de release, mesmo que o `safe-merge` lembre do release.
 
 ## Foto do canal principal e latência

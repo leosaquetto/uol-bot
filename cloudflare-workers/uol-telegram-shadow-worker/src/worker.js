@@ -2940,8 +2940,22 @@ export class UolTelegramShadow extends DurableObject {
       await this.ctx.storage.setAlarm(alarm);
       this.setMetadata("alarm_last_rearmed_at", new Date(now).toISOString());
       this.setMetadata("alarm_last_rearmed_reason", reason);
+    } else if (this.versionCycleDue(alarm, now, interval)) {
+      // Versão nova com o próximo ciclo ainda longe (madrugada de 1 h, #192): roda
+      // um ciclo já, para a versão começar a trabalhar e a verificação pós-deploy
+      // não esperar até 1 h. Uma vez por instância; depois o ritmo volta ao normal.
+      this.versionCycleRequested = true;
+      alarm = now + 1_000;
+      await this.ctx.storage.setAlarm(alarm);
     }
     return new Date(alarm).toISOString();
+  }
+
+  versionCycleDue(alarm, now, interval) {
+    if (this.versionCycleRequested || alarm <= now + interval) return false;
+    const current = String(this.env.WORKER_VERSION?.id || "").trim();
+    const lastCycle = String(this.storageUsage?.primaryLastVersionId || "").trim();
+    return Boolean(current && lastCycle && current !== lastCycle);
   }
 
   async ensureMaintenanceAlarm(urgent = false) {
