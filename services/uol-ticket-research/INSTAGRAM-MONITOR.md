@@ -69,7 +69,7 @@ Forwards automáticos de Stories no grupo de comentários do Telegram são separ
 ## Limites, sessão e recuperação
 
 - Uma coleta de cada vez; até dois GETs Instagram por ciclo e 1.440 reservados em uma janela móvel de 24 horas. A reserva é persistida antes da rede e sobrevive a crash/reinício. Até vinte novos avisos de Story por dia no Worker, com cinquenta registros recentes.
-- HTTP 200 sem payload reconhecido é inconclusivo. Falhas transitórias usam espera crescente. Autenticação pendente entra em espera de seis horas; 429 respeita `Retry-After`, com pelo menos uma hora. Não troca contas/IPs ou contorna desafios.
+- HTTP 200 sem payload reconhecido é inconclusivo. Falhas transitórias usam espera crescente. Autenticação pendente tira só aquela conta do revezamento por seis horas (veja "Duas contas"); 429 respeita `Retry-After`, com pelo menos uma hora, e vale para as duas contas (mesmo IP). Não troca IP nem contorna desafios.
 - Atualização de `Set-Cookie` é automática e privada; aceitação da sessão por tempo ilimitado não é garantida. Um desafio real pode exigir renovação. O monitor continua vivo, registra o motivo e publica seu estado operacional.
 - O coletor publica estado a cada mudança e pelo menos a cada quinze minutos. O Worker expõe saúde separada da coleta UOL e usa o destino operacional já configurado para falhas de autenticação/limite e recuperação, sem cair nos canais públicos.
 - Retentativas da entrada do Worker são idempotentes. Destinos confirmados não são reenviados. Telegram/Discord ambíguos não são repetidos automaticamente; WhatsApp reconcilia a mesma chave e corpo com seu ledger de recibos. Fila e entrega continuam independentes da coleta Instagram.
@@ -77,11 +77,30 @@ Forwards automáticos de Stories no grupo de comentários do Telegram são separ
 
 Os intervalos limitam o tráfego, mas não estabelecem uma quota oficialmente segura do Instagram. Publicação de Story não comprova estoque, elegibilidade ou início de cadastro da campanha.
 
+## Duas contas (dono, 10/12/2026)
+
+Em 10/12 a única conta pediu "não sou robô" às 15h29 UTC e o monitor ficou cego por 6 h: o Story do Rap in Cena POA saiu com 3 h de atraso e o da Ivete em Campinas não saiu. Desde então o monitor aceita duas contas dedicadas (nenhuma é a pessoal do dono), listadas em `config.json` como `"instagramAccounts": ["a", "b"]`. A conta `a` usa `session.json`; a `b`, `session-b.json`. Sem a chave, só a `a` (comportamento antigo).
+
+- **Revezamento:** cada leitura usa a próxima conta disponível; cada uma faz metade das leituras (`instagramAccounts.<id>.reads` no `status.json`).
+- **Troca imediata:** `auth_required` (inclui o desafio "não sou robô" e sessão inválida) tira só aquela conta por 6 h (suspensão: até 1 h). A outra lê o mesmo sinal no ciclo seguinte (~2 s), e a leitura perdida não gasta uma das 4 tentativas do sinal. O `sourceStatus` só vira `auth_required` quando nenhuma conta pode ler.
+- **Volta rápida:** a conta caída tenta uma vez quando chega um sinal novo (atalho do iPhone ou push), no máximo a cada 30 min (`ACCOUNT_PROBE_SECONDS`). Se ler, volta ao revezamento na hora. Importar uma sessão nova (arquivo trocado) também a devolve na hora.
+- **Avisos:** o supervisor avisa na hora `instagram_auth:<conta>` dizendo qual caiu e qual segue lendo, e "Resolvido" quando ela lê de novo. Com todas caídas, também `instagram_auth` ("nenhum Story é lido"). O resumo do supervisor (`instagramAccounts`) mostra estado, leituras, última leitura, queda e volta de cada conta.
+
+### Importar a sessão de uma conta
+
+O dono faz o login; o agente nunca digita senha nem vê cookies. No Mac:
+
+```sh
+node services/uol-ticket-research/import_session.mjs --account b
+```
+
+O script abre o Google Chrome com um perfil vazio e temporário, com DevTools só em 127.0.0.1. O dono entra na conta dedicada e resolve qualquer desafio. Quando aparecem os cookies de login, o script manda a sessão pela entrada padrão do SSH (`~/.config/uol-ticket-research/server.json`) para `session_import.py` na Oracle, que filtra os cookies que o monitor usa, valida com o próprio carregador do monitor, recusa a mesma conta do Instagram sob duas letras e grava `session-b.json` 0600 do usuário `uol-instagram-monitor`. Só imprime a letra, o número de cookies e o resultado. Depois fecha o Chrome e apaga o perfil temporário. Não saia da conta no Chrome: sair invalida a sessão.
+
 ## Arquivos e operação
 
-Código no Oracle: `/opt/uol-instagram-monitor/{instagram.py,monitor.py,trial.py}`. `trial.py` fornece utilitários privados ao monitor; o ensaio de 72 horas não é executado por esta unidade.
+Código no Oracle: `/opt/uol-instagram-monitor/{instagram.py,monitor.py,trial.py,session_import.py}`. `trial.py` fornece utilitários privados ao monitor; o ensaio de 72 horas não é executado por esta unidade.
 
-Estado em `/var/lib/uol-instagram-monitor` (0700, usuário próprio): `session.json`, `config.json`, `monitor.sqlite`, `status.json` e `monitor.lock`. Arquivos de sessão e configuração são 0600. O token de ingest só permite as rotas Instagram, não administração ou resgate. URLs assinadas da mídia ficam apenas no armazenamento privado; relatórios e recibos não as retornam.
+Estado em `/var/lib/uol-instagram-monitor` (0700, usuário próprio): `session.json` (e `session-b.json` da segunda conta), `config.json`, `monitor.sqlite`, `status.json` e `monitor.lock`. Arquivos de sessão e configuração são 0600. O token de ingest só permite as rotas Instagram, não administração ou resgate. URLs assinadas da mídia ficam apenas no armazenamento privado; relatórios e recibos não as retornam.
 
 Rotas no Worker, com `INSTAGRAM_STORY_INGEST_TOKEN`:
 
