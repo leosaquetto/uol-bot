@@ -9,6 +9,9 @@
   },
   "vars": {
     "DELIVERY_MODE": "shadow",
+    // Testes não dependem do relógio: a madrugada lenta (00h–06h BRT) fica desligada
+    // aqui e é testada ligando-a no próprio teste (write-economy).
+    "QUIET_HOURS_BRT": "off",
     "INSTAGRAM_WAKE_CLIENTS": "{\"test\":\"bf04262df449dc4ddcc2af350a7e008e702f0455fcbf9bf13aecd8d66bfd30aa\"}",
     "HUNTER_INTAKE_CLIENTS": "{\"test\":\"d03b39910f9f37a87a62e00894659a804e277cdff02c470c6b9396eed5d393b7\"}",
     "HUNTER_INSTAGRAM_SESSION": "{\"user_agent\":\"synthetic-hunter-browser\",\"cookies\":[{\"name\":\"sessionid\",\"value\":\"synthetic-hunter-private-session\",\"domain\":\".instagram.com\"},{\"name\":\"csrftoken\",\"value\":\"synthetic-hunter-csrf\",\"domain\":\".instagram.com\"},{\"name\":\"foreign\",\"value\":\"must-not-leak\",\"domain\":\"example.test\"}],\"headers\":{\"accept-language\":\"pt-BR\",\"Authorization\":\"must-not-leak\"},\"arbitrary\":\"must-not-leak\"}",
