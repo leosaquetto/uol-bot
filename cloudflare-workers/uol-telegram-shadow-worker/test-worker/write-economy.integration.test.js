@@ -111,6 +111,7 @@ describe("economia de escritas nas rotas quentes", () => {
   it("madrugada estica o alarme para 1 h só sem oferta recente e sem entrega pendente", async () => {
     const stub = env.UOL_TELEGRAM_SHADOW.getByName("write-economy-quiet");
     await runInDurableObject(stub, async (instance, state) => {
+      instance.env = { ...instance.env, QUIET_HOURS_BRT: "0-6" };
       const night = Date.parse("2026-12-10T05:00:00.000Z"); // 02h BRT
       await state.storage.setAlarm(night + 30_000);
       // De dia nada muda.
