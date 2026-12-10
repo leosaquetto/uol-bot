@@ -27,6 +27,9 @@ SOFT_GRACE = {
     # gateway outage outlasts this grace (the monitor runs every 5 min, so it alerts after ~15 min).
     'delivery_unconfigured': int(os.environ.get('DELIVERY_GRACE_SECONDS', str(15 * 60))),
     'version_mismatch': int(os.environ.get('VERSION_GRACE_SECONDS', str(15 * 60))),
+    # 10/12 01:55 and 02:05 UTC: two isolated probes from here to the WhatsApp gateway took 23 s and 11 s and
+    # alerted "outage" at once; the gateway never restarted and the probes around them answered in ~0.1 s.
+    'beeper_gateway_unavailable': int(os.environ.get('GATEWAY_GRACE_SECONDS', str(15 * 60))),
 }
 SOFT_REASONS = set(SOFT_GRACE)
 # The Worker closes a source incident only after >= 5 min stable and two checks (5 min apart, on purpose: it stops
@@ -177,6 +180,7 @@ def main():
         cause = ('incidente do Clube que não fechou, mesmo com as fontes lendo' if recovering
                  else 'versão nova sem propagar' if 'version_mismatch' in reasons
                  else 'gateway de entrega sem resposta' if 'delivery_unconfigured' in reasons
+                 else 'gateway do WhatsApp sem resposta' if 'beeper_gateway_unavailable' in reasons
                  else 'proteção de cota que não liberou')
         reasons_note = f"\nHá {int((now - since) // 60)} min ({cause})."
     else:

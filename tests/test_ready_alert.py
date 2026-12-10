@@ -96,6 +96,25 @@ class ReadyAlertTest(unittest.TestCase):
         self.run_at(20, "healthy", [])
         self.assertEqual(self.sent[-1][0], "UOL normalizado")
 
+    def test_whatsapp_gateway_probe_blips_are_silent(self):
+        # 09/12 night: quota deferral with two isolated slow probes to the WhatsApp gateway.
+        self.run_at(0, "degraded", ["maintenance_deferred"])
+        self.run_at(5, "outage", ["beeper_gateway_unavailable", "maintenance_deferred"])
+        self.run_at(10, "degraded", ["maintenance_deferred"])
+        self.run_at(15, "outage", ["beeper_gateway_unavailable"])
+        self.run_at(20, "healthy", [])
+        self.assertEqual(self.sent, [])
+
+    def test_whatsapp_gateway_outage_alerts_after_grace_and_recovers(self):
+        self.run_at(0, "outage", ["beeper_gateway_unavailable"])
+        self.run_at(10, "outage", ["beeper_gateway_unavailable"])
+        self.assertEqual(self.sent, [])
+        self.run_at(15, "outage", ["beeper_gateway_unavailable"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("gateway do WhatsApp sem resposta", self.sent[0][1])
+        self.run_at(20, "healthy", [])
+        self.assertEqual([title for title, _ in self.sent][-1], "UOL normalizado")
+
     def test_pending_items_without_release_alert_at_once(self):
         self.run_at(0, "degraded", ["dead_letters"])
         self.assertEqual(len(self.sent), 1)
