@@ -775,6 +775,11 @@ class Supervisor:
         if key.startswith('push_') or key.startswith('capacity:'):
             seen = push.get('observedEpoch')
             return seen if isinstance(seen, (int, float)) and -60 <= now - seen <= 600 else None
+        if key == 'instagram_auth' and status.get('sourceStatus') in ('found', 'empty'):
+            # Push-only reads come hours apart: the last good read stays valid evidence
+            # while nothing failed after it (10/12/2026: the alert never closed).
+            seen = instant(status.get('lastSuccessAt'))
+            return seen if seen is not None and seen <= now + 60 else None
         if key in ('instagram_auth', 'instagram_collection'):
             seen = instant(status.get('lastSuccessAt'))
             return seen if seen is not None and -60 <= now - seen <= 1800 else None
@@ -811,7 +816,8 @@ class Supervisor:
         if checked is None or since is None or not 0 <= now - checked <= RECOVERY_MAX_GAP:
             recovery = {'since': iso(now), 'lastEvidenceAt': iso(evidence), 'observations': 1}
             since = now
-        elif evidence > (instant(recovery.get('lastEvidenceAt')) or 0):
+        elif evidence > (instant(recovery.get('lastEvidenceAt')) or 0) or key == 'instagram_auth':
+            # For authentication each clean check counts: a new read is not due without a signal.
             recovery['lastEvidenceAt'] = iso(evidence)
             recovery['observations'] = recovery.get('observations', 0) + 1
         recovery['lastCheckedAt'] = iso(now)
