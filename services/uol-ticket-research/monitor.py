@@ -814,10 +814,22 @@ class Monitor:
                              lastFailover={'from': account, 'at': result['checkedAt']})
                 else:
                     s['nextPoll'] = s['retryNotBefore'] = self.source_resume_epoch(now)
+            elif (result['status'] != 'rate_limited'
+                  and s.get('lastFailoverSequence') != s.get('reservedAccountSequence', 0)
+                  and any(self.account_ready(other, now) for other in self.account_ids() if other != account)):
+                # An inconclusive read can belong to one account's session (11/12/2026: the second
+                # account got only the app shell). The other account reads the same signal once
+                # before the shared backoff; 429 is the IP's and never hands over.
+                failover = True
+                s.update(nextPoll=now, retryNotBefore=0, retryCause='source', sourceStatus=previous_status,
+                         lastFailover={'from': account, 'at': result['checkedAt'],
+                                       'reason': str(result.get('reason') or '')[:48]})
             else:
                 s['nextPoll'] = now + delay
                 s['retryNotBefore'] = s['nextPoll']
                 s['retryCause'] = result['status'] if result['status'] == 'rate_limited' else 'source'
+            if failover:
+                s['lastFailoverSequence'] = s.get('reservedAccountSequence', 0)
         if self.config.get('pushMode') == 'push_only':
             batch = s.get('pushBatch')
             if failover and batch:

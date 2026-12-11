@@ -15,7 +15,7 @@ import re
 import sys
 import tempfile
 
-from instagram import COOKIE_DOMAINS, COOKIE_NAMES, InstagramClient, SessionError
+from instagram import COOKIE_DOMAINS, COOKIE_NAMES, HEADER_NAMES, InstagramClient, SessionError
 from monitor import ACCOUNT_ID, account_session_name
 
 MAX_INPUT_BYTES = 64 * 1024
@@ -27,6 +27,15 @@ def account_user_id(data):
         if isinstance(cookie, dict) and cookie.get('name') == 'ds_user_id' and isinstance(cookie.get('value'), str):
             return cookie['value']
     return ''
+
+
+def browser_headers(data):
+    headers = data.get('headers') if isinstance(data, dict) else None
+    if not isinstance(headers, dict):
+        return {}
+    return {name.lower(): value for name, value in headers.items()
+            if isinstance(name, str) and name.lower() in HEADER_NAMES and isinstance(value, str)
+            and len(value) <= 2048 and not any(c in value for c in '\r\n\0')}
 
 
 def stored_user_id(path):
@@ -51,6 +60,16 @@ def install(raw, account, directory):
     clean = {'user_agent': data.get('user_agent'), 'cookie_header': '',
              'cookies': [c for c in data['cookies'] if isinstance(c, dict) and c.get('name') in COOKIE_NAMES
                          and c.get('domain', '.instagram.com') in COOKIE_DOMAINS]}
+    # Without the navigation headers Instagram serves only the app shell, with no Story
+    # (11/12/2026). Use the browser's own; else the first account's, which are browser hints only.
+    clean['headers'], source = browser_headers(data), 'browser'
+    if not clean['headers'] and account != 'a':
+        try:
+            clean['headers'], source = browser_headers(json.loads((directory / 'session.json').read_text())), 'a'
+        except (OSError, ValueError):
+            pass
+    if not clean['headers']:
+        return {'ok': False, 'error': 'missing_browser_headers'}
     user = account_user_id(clean)
     if not re.fullmatch(r'[0-9]{1,24}', user):
         return {'ok': False, 'error': 'not_logged_in'}
@@ -76,7 +95,8 @@ def install(raw, account, directory):
     finally:
         if temporary is not None:
             os.unlink(temporary)
-    return {'ok': True, 'account': account, 'cookies': len(clean['cookies'])}
+    return {'ok': True, 'account': account, 'cookies': len(clean['cookies']),
+            'headers': len(clean['headers']), 'headersFrom': source}
 
 
 def main():
