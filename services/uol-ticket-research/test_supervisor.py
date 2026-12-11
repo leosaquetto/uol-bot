@@ -312,6 +312,25 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn('conta A pediu verificação', text)
         self.assertIn('Nenhuma conta está lendo', text)
 
+    def test_push_only_authentication_alert_closes_after_one_good_read(self):
+        # 10/12/2026: in push-only mode reads are hours apart, so a single successful read
+        # never became "two newer readings within five minutes" and the alert stayed open.
+        bad = self.healthy()
+        bad['status']['sourceStatus'] = 'auth_required'
+        self.supervisor.run_once(bad)
+        self.now += 120
+        good = self.healthy()
+        good['status']['lastSuccessAt'] = iso(self.now - 60)  # One read, then no more.
+        for _ in range(4):
+            self.now += 120
+            good['loop']['loopAliveAt'] = iso(self.now)
+            good['push']['observedEpoch'] = self.now
+            self.supervisor.run_once(good)
+        self.now += 3600  # Still no other read an hour later: the alert must not reopen or linger.
+        good['loop']['loopAliveAt'] = iso(self.now);good['push']['observedEpoch'] = self.now
+        self.supervisor.run_once(good)
+        self.assertFalse(self.supervisor.state['incidents']['instagram_auth']['active'])
+
     def test_existing_backlog_age_is_not_reset_by_supervisor_installation(self):
         bad = self.healthy()
         bad['status']['outboxProgress'] = {'pending': 1, 'oldestPendingEpoch': self.now - 3600,
