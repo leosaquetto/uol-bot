@@ -18,15 +18,29 @@ const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const LOGIN_URL = 'https://www.instagram.com/accounts/login/';
 // Same list as COOKIE_NAMES in instagram.py; the server filters again.
 const COOKIE_NAMES = new Set(['sessionid', 'csrftoken', 'ds_user_id', 'mid', 'ig_did', 'rur', 'datr', 'ig_nrcb', 'ps_l', 'ps_n', 'wd', 'dpr']);
+// Same list as HEADER_NAMES in instagram.py. Without them Instagram serves only the app shell.
+const HEADER_NAMES = new Set(['accept', 'accept-language', 'upgrade-insecure-requests', 'sec-fetch-dest',
+  'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-user', 'dpr', 'viewport-width', 'sec-ch-prefers-color-scheme',
+  'sec-ch-ua', 'sec-ch-ua-full-version-list', 'sec-ch-ua-mobile', 'sec-ch-ua-model', 'sec-ch-ua-platform',
+  'sec-ch-ua-platform-version']);
+const STORIES_URL = 'https://www.instagram.com/stories/clubeuol/';
 const REMOTE = 'cd /opt/uol-instagram-monitor && sudo -u uol-instagram-monitor /usr/bin/python3 -B session_import.py --account ';
 const WAIT_MS = 20 * 60 * 1000;
 
-export function buildSession(cookies, userAgent) {
+export function navigationHeaders(headers) {
+  const kept = {};
+  for (const [name, value] of Object.entries(headers || {})) {
+    if (HEADER_NAMES.has(name.toLowerCase()) && typeof value === 'string' && !/[\r\n\0]/.test(value)) kept[name.toLowerCase()] = value;
+  }
+  return kept;
+}
+
+export function buildSession(cookies, userAgent, headers = {}) {
   const kept = cookies
     .filter(c => COOKIE_NAMES.has(c.name) && /(^|\.)instagram\.com$/.test(c.domain))
     .map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path || '/', secure: c.secure !== false,
       expires: c.expires > 0 ? Math.floor(c.expires) : null, httpOnly: Boolean(c.httpOnly) }));
-  return { user_agent: userAgent, cookie_header: '', cookies: kept };
+  return { user_agent: userAgent, headers: navigationHeaders(headers), cookie_header: '', cookies: kept };
 }
 
 export function loggedIn(cookies) {
@@ -49,18 +63,45 @@ async function devtools(profile) {
       await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
       let id = 0;
       const waiting = new Map();
+      const listeners = new Set();
       socket.onmessage = event => {
         const message = JSON.parse(event.data);
         const done = waiting.get(message.id);
-        if (done) { waiting.delete(message.id); done(message); }
+        if (done) { waiting.delete(message.id); done(message); } else if (message.method) listeners.forEach(fn => fn(message));
       };
-      return { socket, send: (method, params = {}) => new Promise(resolve => {
+      return { socket, listeners, send: (method, params = {}, sessionId) => new Promise(resolve => {
         waiting.set(++id, resolve);
-        socket.send(JSON.stringify({ id, method, params }));
+        socket.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
       }) };
     } catch { await sleep(300); }
   }
   throw new Error('devtools_unavailable');
+}
+
+// Opens the Stories page in the logged-in tab and keeps the headers Chrome itself sent for it.
+async function captureHeaders(browser) {
+  const { targetInfos } = (await browser.send('Target.getTargets')).result;
+  const page = targetInfos.find(t => t.type === 'page' && t.url.startsWith('https://www.instagram.com/'));
+  if (!page) return {};
+  const { sessionId } = (await browser.send('Target.attachToTarget', { targetId: page.targetId, flatten: true })).result;
+  let documentId = '';
+  const headers = new Promise(resolve => {
+    const seen = new Map();
+    browser.listeners.add(message => {
+      if (message.sessionId !== sessionId) return;
+      if (message.method === 'Network.requestWillBeSent' && message.params.type === 'Document'
+          && message.params.request.url.startsWith(STORIES_URL)) {
+        documentId = message.params.requestId;
+        if (seen.has(documentId)) resolve(seen.get(documentId));
+      } else if (message.method === 'Network.requestWillBeSentExtraInfo') {
+        seen.set(message.params.requestId, message.params.headers);
+        if (message.params.requestId === documentId) resolve(message.params.headers);
+      }
+    });
+  });
+  await browser.send('Network.enable', {}, sessionId);
+  await browser.send('Page.navigate', { url: STORIES_URL }, sessionId);
+  return Promise.race([headers, sleep(20000).then(() => ({}))]);
 }
 
 function upload(server, account, body) {
@@ -96,8 +137,8 @@ async function main() {
     await sleep(3000);  // Let the page settle the last cookies after the login redirect.
     cookies = (await browser.send('Storage.getCookies')).result?.cookies || [];
     const { userAgent } = (await browser.send('Browser.getVersion')).result;
-    const session = buildSession(cookies, userAgent);
-    console.log(`Login visto (${session.cookies.length} cookies). Enviando para a Oracle...`);
+    const session = buildSession(cookies, userAgent, await captureHeaders(browser));
+    console.log(`Login visto (${session.cookies.length} cookies, ${Object.keys(session.headers).length} cabeçalhos). Enviando para a Oracle...`);
     const result = await upload(server, account, JSON.stringify(session));
     console.log(result.out || `ssh terminou com código ${result.code}`);
     await browser.send('Browser.close').catch(() => {});

@@ -652,6 +652,30 @@ class MonitorTests(unittest.TestCase):
         self.assertTrue(m.reserve_poll())
         self.assertEqual(m.state['reservedAccount'], 'a')
 
+    def test_inconclusive_read_hands_the_same_signal_to_the_other_account_once(self):
+        m = self.two_accounts()
+        shell = self.result();shell.update(status='unknown', reason='no_validated_story_structure', stories=[])
+        self.push(1)
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'a')
+        m.record(dict(shell))
+        # Not an authentication problem: the account stays in the turn, but the other reads now.
+        self.assertEqual(m.state['instagramAccounts']['a']['status'], 'active')
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'b')
+        self.assertEqual(m.state['pushBatch']['attempts'], 1)
+        m.record(dict(shell))
+        # Both inconclusive on the same signal: the shared backoff applies, no ping-pong.
+        self.assertFalse(m.reserve_poll())
+        self.assertEqual(m.state['sourceStatus'], 'unknown')
+        self.assertGreater(m.state['retryNotBefore'], self.now)
+
+    def test_rate_limit_is_shared_and_never_hands_over(self):
+        m = self.two_accounts()
+        limited = self.result();limited.update(status='rate_limited', reason='http_429', stories=[])
+        self.push(1)
+        self.assertTrue(m.reserve_poll());m.record(limited)
+        self.assertFalse(m.reserve_poll())
+        self.assertGreaterEqual(m.state['retryNotBefore'], self.now+3600)
+
     def test_private_config_accepts_up_to_two_instagram_accounts(self):
         config = {'ingestUrl': monitor_module.INGEST_URL, 'ingestToken': 'a'*64, 'instagramAccounts': ['a', 'b']}
         path = self.path/'config.json'

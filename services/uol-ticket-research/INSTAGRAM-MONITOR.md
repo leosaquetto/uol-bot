@@ -83,6 +83,7 @@ Em 10/12 a única conta pediu "não sou robô" às 15h29 UTC e o monitor ficou c
 
 - **Revezamento:** cada leitura usa a próxima conta disponível; cada uma faz metade das leituras (`instagramAccounts.<id>.reads` no `status.json`).
 - **Troca imediata:** `auth_required` (inclui o desafio "não sou robô" e sessão inválida) tira só aquela conta por 6 h (suspensão: até 1 h). A outra lê o mesmo sinal no ciclo seguinte (~2 s), e a leitura perdida não gasta uma das 4 tentativas do sinal. O `sourceStatus` só vira `auth_required` quando nenhuma conta pode ler.
+- **Leitura inconclusiva:** se uma conta recebe resposta sem Stories reconhecíveis (por exemplo, só a casca do app), a outra lê o mesmo sinal uma vez, na hora. Se as duas falharem no mesmo sinal, vale a espera comum. 429 nunca passa a vez (o IP é o mesmo).
 - **Volta rápida:** a conta caída tenta uma vez quando chega um sinal novo (atalho do iPhone ou push), no máximo a cada 30 min (`ACCOUNT_PROBE_SECONDS`). Se ler, volta ao revezamento na hora. Importar uma sessão nova (arquivo trocado) também a devolve na hora.
 - **Avisos:** o supervisor avisa na hora `instagram_auth:<conta>` dizendo qual caiu e qual segue lendo, e "Resolvido" quando ela lê de novo. Com todas caídas, também `instagram_auth` ("nenhum Story é lido"). O resumo do supervisor (`instagramAccounts`) mostra estado, leituras, última leitura, queda e volta de cada conta.
 
@@ -94,7 +95,7 @@ O dono faz o login; o agente nunca digita senha nem vê cookies. No Mac:
 node services/uol-ticket-research/import_session.mjs --account b
 ```
 
-O script abre o Google Chrome com um perfil vazio e temporário, com DevTools só em 127.0.0.1. O dono entra na conta dedicada e resolve qualquer desafio. Quando aparecem os cookies de login, o script manda a sessão pela entrada padrão do SSH (`~/.config/uol-ticket-research/server.json`) para `session_import.py` na Oracle, que filtra os cookies que o monitor usa, valida com o próprio carregador do monitor, recusa a mesma conta do Instagram sob duas letras e grava `session-b.json` 0600 do usuário `uol-instagram-monitor`. Só imprime a letra, o número de cookies e o resultado. Depois fecha o Chrome e apaga o perfil temporário. Não saia da conta no Chrome: sair invalida a sessão.
+O script abre o Google Chrome com um perfil vazio e temporário, com DevTools só em 127.0.0.1. O dono entra na conta dedicada e resolve qualquer desafio. Quando aparecem os cookies de login, o script manda a sessão pela entrada padrão do SSH (`~/.config/uol-ticket-research/server.json`) para `session_import.py` na Oracle, que filtra os cookies que o monitor usa, guarda os cabeçalhos de navegação (sem eles o Instagram devolve só a casca do app, sem Stories: aconteceu com a conta B em 11/12; o script os copia da navegação do próprio Chrome até `/stories/clubeuol/` e, se vierem vazios, a Oracle usa os da conta A), valida com o próprio carregador do monitor, recusa a mesma conta do Instagram sob duas letras e grava `session-b.json` 0600 do usuário `uol-instagram-monitor`. Só imprime a letra, o número de cookies e o resultado. Depois fecha o Chrome e apaga o perfil temporário. Não saia da conta no Chrome: sair invalida a sessão.
 
 ## Arquivos e operação
 
