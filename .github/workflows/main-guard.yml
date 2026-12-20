@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   audit:
-    runs-on: ubuntu-latest
+    runs-on: [contabo-leve]  # máquina leve na Contabo: 0 min do GitHub (Leo, 20/12/2026)
     timeout-minutes: 3
     steps:
       - name: Conferir CI do PR mesclado
