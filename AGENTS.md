@@ -17,6 +17,7 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - O release publica o HEAD do `main` inteiro. Se outra sessão mesclou depois de você, um único release leva os dois PRs. Antes de rodar, confira `npx wrangler deployments list` e o quadro, para não haver dois releases ao mesmo tempo.
 - A verificação pós-deploy espera até 10 min enquanto o único erro for a versão nova propagando (`UOL_VERIFY_PROPAGATION_SECONDS`, padrão 600); os outros erros têm 30 tentativas de 5 s. Se ainda assim falhar com `version_metadata_mismatch`, rode de novo só a verificação: `EXPECTED_VERSION_ID=<versão> EXPECTED_DELIVERY_MODE=live npm run postdeploy:check`.
 - O monitor da gcp-box (`ops/gcp-ready-monitor`) só avisa `version_mismatch` se durar mais de 15 min, mesmo junto de pendências da versão anterior; falha do próprio Worker (varredura ou alarme parados, HTTP) avisa na hora. Mudou `ready-alert.py`? Reinstale com `ops/gcp-ready-monitor/install.sh <ntfy.json>`.
+- De madrugada (00h–06h BRT) o ciclo principal roda de hora em hora. A primeira leitura do `/readyz` numa versão nova antecipa um ciclo para daqui a 1 s, uma vez por instância (`versionCycleDue`), para a verificação pós-deploy não esperar até 1 h.
 - Mudanças só em `scripts/`, testes ou docs não precisam de release, mesmo que o `safe-merge` lembre do release.
 
 ## Foto do canal principal e latência
@@ -47,6 +48,7 @@ Vale para Claude, Codex, Antigravity e qualquer outro agente. Escrito em 18/11/2
 - Os outros warnings (fontes, API oscilando, webhook, fila) vão num **resumo diário às 09:00 BRT**. A lista é configurável por `OPS_DIGEST_KINDS` (`none` manda todos na hora).
 - O texto do aviso é montado no envio: resumo fixo, título da oferta e ação. Nunca use `incidents.details` no aviso, porque pode conter erro bruto do provedor.
 - Alerta novo precisa de tolerância maior que o tempo normal do fluxo; senão ele vira alarme que se resolve sozinho.
+- Supervisor da Oracle e monitor da gcp-box seguem a mesma regra desde 10/12/2026: na hora só o que pede ação (lista em `IMMEDIATE_PREFIXES`), um aviso por episódio, o resto no resumo das 09h (`services/uol-ticket-research/INSTAGRAM-MONITOR.md`).
 
 ## Onde ver o estado (admin, token em `~/.config/uol-ticket-research/shadow-admin-token`)
 

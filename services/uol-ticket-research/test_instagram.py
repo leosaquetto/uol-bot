@@ -346,6 +346,13 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(result["status"], "auth_required")
             self.assertEqual(len(opener.requests), 1)
             self.assert_safe_result(result)
+        for location in ("/accounts/suspended/?next=/stories/clubeuol/", "https://www.instagram.com/accounts/suspended/"):
+            result, opener = self.collect([FakeResponse(302, location=location)])
+            self.assertEqual((result["status"], result["reason"]), ("auth_required", "account_suspended"))
+            self.assertEqual(len(opener.requests), 1)
+            self.assert_safe_result(result)
+        result, _ = self.collect([FakeResponse(302, location="/accounts/login/")])
+        self.assertEqual(result["reason"], "http_auth_required")
         result, _ = self.collect([FakeResponse(302, location="?r=one"), FakeResponse(302, location="/accounts/login/")])
         self.assertEqual(result["status"], "auth_required")
 

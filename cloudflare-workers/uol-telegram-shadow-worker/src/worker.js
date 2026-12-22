@@ -1,5 +1,6 @@
 import {createSaquettoOSPush} from '../../../services/saquetto-drops/src/saquettoos-push.mjs';
 import { DurableObject } from "cloudflare:workers";
+import { publicSourceHealth } from "./public-source-health.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { InstagramWakeQueue, authenticateWake, WAKE_BODY_LIMIT } from "./instagram-wake.js";
 import { HunterIntakeQueue, HUNTER_METADATA_KEY,
@@ -135,6 +136,7 @@ import {
   ticketProbeBudget,
 } from "./ticket-soldout-probe.js";
 import { readinessChecksOk } from "./health-contract.js";
+import { quietIntervalSeconds, quietWindow, scanMaxAgeMs } from "./quiet-hours.js";
 import {
   InstagramStoryInbox,
   initializeInstagramStorySchema,
@@ -185,6 +187,12 @@ let publicReadinessCache = {
   expiresAt: 0,
   payload: null,
 };
+
+// Conteúdo de um snapshot sem os carimbos de tempo (chaves terminadas em At ou
+// Ms, em qualquer nível): decide se uma gravação traz informação nova.
+export function runtimeContentSignature(value) {
+  return JSON.stringify(value, (key, item) => (/(At|Ms)$/.test(key) ? undefined : item));
+}
 
 function envNumber(env, name, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
   const parsed = Number.parseInt(String(env[name] || ""), 10);
@@ -600,6 +608,10 @@ function rowToOffer(row) {
 
 const ENRICHMENT_MAX_FAILURES = 10;
 
+function offerRowTouchMinutes(env) {
+  return envNumber(env, "OFFER_ROW_LAST_SEEN_TOUCH_MINUTES", 60, 1, 1_440);
+}
+
 export class UolTelegramShadow extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
@@ -612,6 +624,10 @@ export class UolTelegramShadow extends DurableObject {
     this.metadataCache = new Map();
     this.instagramWake = new InstagramWakeQueue(this.metadataValue.bind(this), this.setMetadata.bind(this), env);
     this.runtimeSnapshotCache = new Map();
+    // Quando cada chave de metadata foi gravada em disco e o conteúdo (sem carimbos)
+    // gravado de cada snapshot runtime:*. Só memória: zera a cada reinício do DO.
+    this.metadataPersistedAt = new Map();
+    this.runtimeContentPersisted = new Map();
     this.readinessCache = null;
     this.catalogCache = null;
     this.storageContext = new AsyncLocalStorage();
@@ -2029,6 +2045,42 @@ export class UolTelegramShadow extends DurableObject {
       normalized,
     );
     this.metadataCache.set(key, normalized);
+    this.metadataPersistedAt.set(key, Date.now());
+  }
+
+  // Carimbo de tempo: fica na memória e vai ao disco no máximo a cada
+  // RUNTIME_STAMP_PERSIST_SECONDS (padrão 300). 10/12/2026: metade das linhas
+  // gravadas pelo DO eram carimbos regravados a cada ciclo de 30 s. Depois de
+  // um reinício o valor lido do disco pode estar até esse intervalo atrasado.
+  setMetadataLazy(key, value, now = Date.now()) {
+    const normalized = String(value || "");
+    const persistedAt = this.metadataPersistedAt.get(key);
+    const intervalMs = envNumber(this.env, "RUNTIME_STAMP_PERSIST_SECONDS", 300, 0, 3_600) * 1_000;
+    if (persistedAt !== undefined && now - persistedAt < intervalMs) {
+      this.metadataCache.set(key, normalized);
+      return false;
+    }
+    this.setMetadata(key, normalized);
+    return true;
+  }
+
+  // Folga para um carimbo lido do disco: logo depois de um reinício do DO, antes
+  // da primeira gravação desta instância, o valor pode estar até
+  // RUNTIME_STAMP_PERSIST_SECONDS atrasado (setMetadataLazy). Com a instância
+  // aquecida a folga é zero, então um bot travado continua sendo detectado igual.
+  diskStampSlackMs(key) {
+    if (this.metadataPersistedAt.has(key)) return 0;
+    return envNumber(this.env, "RUNTIME_STAMP_PERSIST_SECONDS", 300, 0, 3_600) * 1_000;
+  }
+
+  // Snapshot runtime:*: conteúdo novo vai ao disco na hora; se só mudaram
+  // carimbos (chaves terminadas em At/Ms), segue a regra de setMetadataLazy.
+  persistRuntimeMetadata(key, snapshot) {
+    const content = runtimeContentSignature(snapshot);
+    const serialized = JSON.stringify(snapshot);
+    if (this.runtimeContentPersisted.get(key) === content) this.setMetadataLazy(key, serialized);
+    else this.setMetadata(key, serialized);
+    this.runtimeContentPersisted.set(key, content);
   }
 
   setMetadataIfChanged(key, value) {
@@ -2074,7 +2126,7 @@ export class UolTelegramShadow extends DurableObject {
 
   setRuntimeSnapshot(name, snapshot) {
     const normalized = snapshot && typeof snapshot === "object" ? snapshot : {};
-    this.setMetadata(`runtime:${name}`, JSON.stringify(normalized));
+    this.persistRuntimeMetadata(`runtime:${name}`, normalized);
     this.runtimeSnapshotCache.set(name, normalized);
   }
 
@@ -2102,7 +2154,7 @@ export class UolTelegramShadow extends DurableObject {
         ? ticketListing
         : {},
     };
-    this.setMetadata("runtime:critical_sources", JSON.stringify(normalized));
+    this.persistRuntimeMetadata("runtime:critical_sources", normalized);
     this.runtimeSnapshotCache.set("critical_sources", normalized);
     this.runtimeSnapshotCache.set("api", normalized.api);
     this.runtimeSnapshotCache.set("ticket_listing", normalized.ticketListing);
@@ -2684,9 +2736,20 @@ export class UolTelegramShadow extends DurableObject {
     return fetchTicketCodeOffer(code);
   }
 
+  // Hidden (Story-only) campaigns are found only by probing codes, so this is
+  // not optional maintenance: it keeps running while other optional work waits
+  // for the account quota, and stops only near the real daily write limit.
+  // On 10/12/2026 the optional-work guard paused it for 19 h and an Ivete
+  // Sangalo campaign (qde) was never announced.
+  ticketCodeDiscoveryBudgetAllowed() {
+    const usage = this.storageUsageSnapshot();
+    const ceiling = envNumber(this.env, "TICKET_CODE_DISCOVERY_WRITE_CEILING", 95_000, 0, 100_000);
+    return usage.primaryAllowed !== false && Number(usage.accountRowsWritten || 0) < ceiling;
+  }
+
   scheduleTicketCodeDiscovery() {
     if (this.env.TICKET_CODE_DISCOVERY_ENABLED !== "true" ||
-        !this.storageUsageSnapshot().maintenanceAllowed || !this.metadataValue("initialized_at")) return;
+        !this.ticketCodeDiscoveryBudgetAllowed() || !this.metadataValue("initialized_at")) return;
     if (this.ticketCodeDiscoveryInFlight) return this.ticketCodeDiscoveryInFlight;
     const previous = this.runtimeSnapshot("ticket_code_discovery");
     const anchors = [...(this.runtimeSnapshot("api").codeAnchors || []),
@@ -2849,6 +2912,35 @@ export class UolTelegramShadow extends DurableObject {
     };
   }
 
+  // Madrugada (QUIET_HOURS_BRT, padrão 0-6): sem oferta nos últimos 30 min e sem
+  // entrega recente pendente, o próximo alarme vai para daqui a
+  // QUIET_INTERVAL_SECONDS (padrão 1 h), nunca depois do fim da janela. Se algo
+  // aparecer, o ciclo seguinte volta a 30 s. O rearme de 30 s feito no início do
+  // alarme continua valendo quando este passo falha.
+  async applyQuietCadence(result, nowMs = Date.now()) {
+    if (Number(result?.newOffers || 0) > 0 || Number(result?.mainSent || 0) > 0) {
+      this.lastOfferActivityAt = nowMs;
+    }
+    const window = quietWindow(nowMs, this.env);
+    if (!window.quiet) return false;
+    if (nowMs - Number(this.lastOfferActivityAt || 0) < 30 * 60_000) return false;
+    const recentCutoff = new Date(nowMs - 2 * 3_600_000).toISOString();
+    const pending = this.sqlExec(
+      `SELECT 1 FROM offers
+       WHERE status IN ('delivery_pending', 'partial_delivery') AND first_seen_at >= ?
+       LIMIT 1`,
+      recentCutoff,
+    ).toArray().length;
+    if (pending) return false;
+    const current = await this.ctx.storage.getAlarm();
+    // Um pedido imediato (wake) feito durante o ciclo tem prioridade.
+    if (current != null && current < nowMs + 20_000) return false;
+    const target = Math.min(nowMs + quietIntervalSeconds(this.env) * 1_000, window.endsAt);
+    if (current != null && current >= target) return false;
+    await this.ctx.storage.setAlarm(Math.max(nowMs + 1_000, target));
+    return true;
+  }
+
   async ensureAlarm() {
     const interval = envNumber(this.env, "ALARM_INTERVAL_SECONDS", 30, 10, 3_600) * 1_000;
     const now = Date.now();
@@ -2859,8 +2951,22 @@ export class UolTelegramShadow extends DurableObject {
       await this.ctx.storage.setAlarm(alarm);
       this.setMetadata("alarm_last_rearmed_at", new Date(now).toISOString());
       this.setMetadata("alarm_last_rearmed_reason", reason);
+    } else if (this.versionCycleDue(alarm, now, interval)) {
+      // Versão nova com o próximo ciclo ainda longe (madrugada de 1 h, #192): roda
+      // um ciclo já, para a versão começar a trabalhar e a verificação pós-deploy
+      // não esperar até 1 h. Uma vez por instância; depois o ritmo volta ao normal.
+      this.versionCycleRequested = true;
+      alarm = now + 1_000;
+      await this.ctx.storage.setAlarm(alarm);
     }
     return new Date(alarm).toISOString();
+  }
+
+  versionCycleDue(alarm, now, interval) {
+    if (this.versionCycleRequested || alarm <= now + interval) return false;
+    const current = String(this.env.WORKER_VERSION?.id || "").trim();
+    const lastCycle = String(this.storageUsage?.primaryLastVersionId || "").trim();
+    return Boolean(current && lastCycle && current !== lastCycle);
   }
 
   async ensureMaintenanceAlarm(urgent = false) {
@@ -2928,7 +3034,7 @@ export class UolTelegramShadow extends DurableObject {
       run.error,
     );
     this.sqlExec(
-      "DELETE FROM runs WHERE id NOT IN (SELECT id FROM runs ORDER BY id DESC LIMIT 240)",
+      "DELETE FROM runs WHERE id <= (SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET 240)",
     );
   }
 
@@ -3709,7 +3815,7 @@ export class UolTelegramShadow extends DurableObject {
         recovered += 1;
       }
       try { this.enqueueOperationalDigest(now); } catch { /* the digest never blocks health */ }
-      this.setMetadata("ops_health_checked_at", nowIso);
+      this.setMetadataLazy("ops_health_checked_at", nowIso);
     } finally {
       // Queue pressure cannot prevent already accepted notification work from
       // advancing. A new incident is retried once capacity is available.
@@ -4002,13 +4108,11 @@ export class UolTelegramShadow extends DurableObject {
     newStatus,
     { availabilityIdentityKeys = null, restockIdentityKeys = null } = {},
   ) {
-    const lastSeenTouchMinutes = envNumber(
-      this.env,
-      "OFFER_LAST_SEEN_TOUCH_MINUTES",
-      15,
-      1,
-      1_440,
-    );
+    // offers.last_seen_at só alimenta a vitrine do catálogo e a espera de 7 dias
+    // para reaproveitar um ID; a frescura das fontes usa source_observations
+    // (OFFER_LAST_SEEN_TOUCH_MINUTES). Tocar cada oferta a cada 15 min custava
+    // ~100 linhas escritas por toque (09/12/2026).
+    const lastSeenTouchMinutes = offerRowTouchMinutes(this.env);
     const lastSeenTouchCutoff = new Date(
       Date.parse(nowIso) - lastSeenTouchMinutes * 60_000,
     ).toISOString();
@@ -4158,7 +4262,7 @@ export class UolTelegramShadow extends DurableObject {
           "UPDATE offers SET last_seen_at = ? WHERE id = ? AND last_seen_at < ?",
           nowIso,
           terminal.id,
-          nowIso,
+          lastSeenTouchCutoff,
         );
         if (reusable) {
           const cycle = nowIso.replace(/\D/g, "").slice(0, 12);
@@ -7788,7 +7892,7 @@ export class UolTelegramShadow extends DurableObject {
       logEvent("warn", "uol_telegram_maintenance", result);
       return result;
     }
-    this.setMetadata("maintenance_periodic_started_at", startedAt.toISOString());
+    this.setMetadataLazy("maintenance_periodic_started_at", startedAt.toISOString());
     const result = {
       ok: true,
       reason: source === "alarm" ? "periodic" : "manual",
@@ -8264,6 +8368,11 @@ export class UolTelegramShadow extends DurableObject {
       logEvent("error", "uol_telegram_maintenance_failed", {
         error: sanitizeError(error),
       });
+    }
+    try {
+      await this.applyQuietCadence(result);
+    } catch (error) {
+      logEvent("warn", "uol_quiet_cadence_failed", { error: sanitizeError(error) });
     }
   }
 
@@ -9145,13 +9254,7 @@ export class UolTelegramShadow extends DurableObject {
         1,
         1_440,
       ),
-      offerTouchMinutes: envNumber(
-        this.env,
-        "OFFER_LAST_SEEN_TOUCH_MINUTES",
-        15,
-        1,
-        1_440,
-      ),
+      offerTouchMinutes: offerRowTouchMinutes(this.env),
       apiCards: Math.max(
         Number(api.lastOffersSeen || 0),
         Number(api.lastSuccessfulOffersSeen || 0),
@@ -9500,13 +9603,15 @@ export class UolTelegramShadow extends DurableObject {
       Date.parse(this.runtimeValue("ticket_listing", "lastSuccessAt")),
     ].filter(Number.isFinite);
     const lastScanAt = sourceSuccessTimes.length ? Math.max(...sourceSuccessTimes) : Number.NaN;
-    const scanFresh = Number.isFinite(lastScanAt) &&
-      now - lastScanAt <= Math.max(120_000, intervalSeconds * 6_000);
+    const scanMaxAge = scanMaxAgeMs(now, this.env, Math.max(120_000, intervalSeconds * 6_000)) +
+      this.diskStampSlackMs("runtime:critical_sources");
+    const scanFresh = Number.isFinite(lastScanAt) && now - lastScanAt <= scanMaxAge;
     const lastMaintenanceAt = Date.parse(
       this.runtimeValue("maintenance", "lastCompletedAt", "maintenance_last_completed_at") || "",
     );
     const maintenanceRecentlyCompleted = Number.isFinite(lastMaintenanceAt) &&
-      now - lastMaintenanceAt <= Math.max(120_000, maintenanceIntervalSeconds * 6_000);
+      now - lastMaintenanceAt <= scanMaxAgeMs(now, this.env, Math.max(120_000, maintenanceIntervalSeconds * 6_000)) +
+        this.diskStampSlackMs("runtime:maintenance");
     const debtLimit = debtCutoff(this.env, now);
     const incidents = this.sqlExec(
       `SELECT
@@ -9640,7 +9745,7 @@ export class UolTelegramShadow extends DurableObject {
       maintenanceIntervalSeconds,
       htmlIntervalSeconds,
       observationTouchMinutes,
-      offerTouchMinutes: observationTouchMinutes,
+      offerTouchMinutes: offerRowTouchMinutes(this.env),
       apiCards: Math.max(
         Number(apiSnapshot.lastOffersSeen || 0),
         Number(apiSnapshot.lastSuccessfulOffersSeen || 0),
@@ -9699,6 +9804,13 @@ export class UolTelegramShadow extends DurableObject {
       storageReadBudget,
       storageWriteBudget,
       lastScanAt: Number.isFinite(lastScanAt) ? new Date(lastScanAt).toISOString() : "",
+      scanMaxAgeSeconds: Math.ceil(scanMaxAge / 1_000),
+      sources: {
+        api: publicSourceHealth(this.runtimeSnapshot("api")),
+        ticketListing: publicSourceHealth(this.runtimeSnapshot("ticket_listing"), {
+          failureStreak: Math.max(0, Math.floor(Number(this.runtimeSnapshot("ticket_listing")?.failureStreak) || 0)),
+        }),
+      },
       checkedAt: new Date(now).toISOString(),
     };
     this.readinessCache = { cachedAt: now, value: result };

@@ -1,5 +1,6 @@
 export const HEALTH_WORKER_NAME = "uol-telegram-shadow-pilot";
 export const DEFAULT_MAX_SCAN_AGE_MS = 180_000;
+const MAX_ANNOUNCED_SCAN_AGE_MS = 75 * 60_000;
 
 const HARD_REASONS = new Set([
   "liveness_http",
@@ -157,7 +158,12 @@ export function evaluateHealthContract({
     }
 
     const lastScanAt = finiteTimestamp(ready.lastScanAt);
-    if (lastScanAt === null || safeNowMs - lastScanAt > effectiveMaxScanAgeMs) {
+    // Na madrugada lenta o próprio Worker anuncia uma idade maior (até 1 h + 10 min).
+    const announcedMaxMs = Number(ready.scanMaxAgeSeconds) * 1_000;
+    const scanAgeLimitMs = Number.isFinite(announcedMaxMs) && announcedMaxMs > 0
+      ? Math.max(effectiveMaxScanAgeMs, Math.min(announcedMaxMs, MAX_ANNOUNCED_SCAN_AGE_MS))
+      : effectiveMaxScanAgeMs;
+    if (lastScanAt === null || safeNowMs - lastScanAt > scanAgeLimitMs) {
       addReason(reasons, "scan_stale");
     }
 

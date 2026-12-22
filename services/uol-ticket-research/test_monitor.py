@@ -368,6 +368,16 @@ class MonitorTests(unittest.TestCase):
         self.m.record(self.result());self.m.publish_health(report)
         self.assertEqual(len(sent),3)
 
+    def test_suspended_account_keeps_short_backoff_and_publishes_known_reason(self):
+        sent=[]
+        suspended=self.result();suspended.update(status='auth_required',reason='account_suspended',stories=[])
+        self.m.record(suspended);self.m.publish_health(lambda c,p:sent.append(p) or True)
+        self.assertEqual(sent[-1]['reason'],'http_auth_required')
+        self.assertLessEqual(self.m.state['retryNotBefore']-self.now,3600)
+        login=self.result();login.update(status='auth_required',reason='http_auth_required',stories=[])
+        self.m.record(login)
+        self.assertEqual(self.m.state['retryNotBefore']-self.now,21600)
+
     def test_local_session_validation_preserves_old_collection_and_never_requests_instagram(self):
         self.m.config['pushMode'] = 'push_only'
         old_result = {'status': 'auth_required', 'reason': 'invalid_session_file', 'requests': 0}
@@ -555,6 +565,139 @@ class MonitorTests(unittest.TestCase):
         self.addCleanup(restart.db.close)
         self.assertFalse(restart.reserve_poll())
 
+    # Two Instagram accounts (owner, 10/12/2026): turns, immediate failover, quick return.
+    def two_accounts(self, mode='push_only'):
+        self.m.db.close()
+        self.m = Monitor(self.path, {'pushMode': mode, 'instagramAccounts': ['a', 'b']}, clock=lambda: self.now)
+        self.addCleanup(self.m.db.close)
+        (self.path/'session-b.json').write_text(json.dumps({'user_agent': 'fixture-agent-b'}))
+        return self.m
+
+    def auth_failed(self):
+        failed = self.result();failed.update(status='auth_required', reason='login_payload', stories=[], requests=2)
+        return failed
+
+    def test_two_accounts_take_turns_reading(self):
+        m = self.two_accounts(mode='poll')
+        used = []
+        for _ in range(4):
+            self.assertTrue(m.reserve_poll())
+            used.append(m.state['reservedAccount'])
+            self.assertEqual(m.session_path().name, 'session.json' if used[-1] == 'a' else 'session-b.json')
+            m.record(self.result())
+            self.now += 131
+        self.assertEqual(used, ['a', 'b', 'a', 'b'])
+        self.assertEqual({k: v['reads'] for k, v in m.state['instagramAccounts'].items()}, {'a': 2, 'b': 2})
+        saved = json.loads((self.path/'status.json').read_text())
+        self.assertEqual(saved['instagramAccounts']['b']['status'], 'active')
+
+    def test_challenged_account_hands_the_same_signal_to_the_other_at_once(self):
+        m = self.two_accounts()
+        self.push(1)
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual(m.state['reservedAccount'], 'a')
+        m.record(self.auth_failed())
+        self.assertEqual(m.state['instagramAccounts']['a']['status'], 'auth_required')
+        self.assertEqual(m.state['instagramAccounts']['a']['blockedUntil'], self.now+6*3600)
+        self.assertNotEqual(m.state['sourceStatus'], 'auth_required')
+        # Same tick, no 6 h wait: the other account reads, and the failed read spent no attempt.
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual(m.state['reservedAccount'], 'b')
+        self.assertEqual(m.state['pushBatch']['attempts'], 1)
+        m.record(self.result())
+        self.assertEqual(m.state['sourceStatus'], 'found')
+        self.assertEqual(m.db.execute('SELECT count(*) FROM outbox').fetchone()[0], 1)
+        # The fallen account stays out of the turn while the other keeps reading.
+        self.now += 120;self.push(2, story_id=None)
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual(m.state['reservedAccount'], 'b')
+
+    def test_both_accounts_down_wait_and_fallen_one_probes_once_per_new_signal(self):
+        m = self.two_accounts()
+        self.push(1)
+        self.assertTrue(m.reserve_poll());m.record(self.auth_failed())
+        self.assertTrue(m.reserve_poll());m.record(self.auth_failed())
+        self.assertEqual(m.state['sourceStatus'], 'auth_required')
+        self.assertEqual(m.state['retryNotBefore'], self.now+6*3600)
+        self.now += 600;self.push(2, story_id=None)
+        self.assertFalse(m.reserve_poll())  # Under 30 minutes: no probe.
+        self.now += 1200
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual((m.state['reservedAccount'], m.state['reservedAccountMode']), ('a', 'probe'))
+        m.record(self.auth_failed())
+        # Each fallen account tries the new signal once, then both wait for another signal.
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual((m.state['reservedAccount'], m.state['reservedAccountMode']), ('b', 'probe'))
+        m.record(self.auth_failed())
+        self.assertEqual(m.state['sourceStatus'], 'auth_required')
+        self.now += 60
+        self.assertFalse(m.reserve_poll())
+        self.now += 1800;self.push(3, story_id=None)
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual(m.state['reservedAccountMode'], 'probe')
+        m.record(self.result())
+        self.assertEqual(m.state['instagramAccounts'][m.state['reservedAccount']]['status'], 'active')
+        self.assertIn('recoveredAt', m.state['instagramAccounts'][m.state['reservedAccount']])
+
+    def test_reimported_session_rejoins_the_turn_without_waiting(self):
+        m = self.two_accounts(mode='poll')
+        self.assertTrue(m.reserve_poll());m.record(self.auth_failed())
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'b');m.record(self.result())
+        self.now += 131
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'b');m.record(self.result())
+        replacement = self.path/'session.json.new'
+        replacement.write_text(json.dumps({'user_agent': 'fixture-agent', 'renewed': True}))
+        os.replace(replacement, self.path/'session.json')
+        self.now += 131
+        self.assertTrue(m.reserve_poll())
+        self.assertEqual(m.state['reservedAccount'], 'a')
+
+    def test_inconclusive_read_hands_the_same_signal_to_the_other_account_once(self):
+        m = self.two_accounts()
+        shell = self.result();shell.update(status='unknown', reason='no_validated_story_structure', stories=[])
+        self.push(1)
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'a')
+        m.record(dict(shell))
+        # Not an authentication problem: the account stays in the turn, but the other reads now.
+        self.assertEqual(m.state['instagramAccounts']['a']['status'], 'active')
+        self.assertTrue(m.reserve_poll());self.assertEqual(m.state['reservedAccount'], 'b')
+        self.assertEqual(m.state['pushBatch']['attempts'], 1)
+        m.record(dict(shell))
+        # Both inconclusive on the same signal: the shared backoff applies, no ping-pong.
+        self.assertFalse(m.reserve_poll())
+        self.assertEqual(m.state['sourceStatus'], 'unknown')
+        self.assertGreater(m.state['retryNotBefore'], self.now)
+
+    def test_rate_limit_is_shared_and_never_hands_over(self):
+        m = self.two_accounts()
+        limited = self.result();limited.update(status='rate_limited', reason='http_429', stories=[])
+        self.push(1)
+        self.assertTrue(m.reserve_poll());m.record(limited)
+        self.assertFalse(m.reserve_poll())
+        self.assertGreaterEqual(m.state['retryNotBefore'], self.now+3600)
+
+    def test_private_config_accepts_up_to_two_instagram_accounts(self):
+        config = {'ingestUrl': monitor_module.INGEST_URL, 'ingestToken': 'a'*64, 'instagramAccounts': ['a', 'b']}
+        path = self.path/'config.json'
+        path.write_text(json.dumps(config));os.chmod(path, 0o600)
+        self.assertEqual(monitor_module.private_config(path)['instagramAccounts'], ['a', 'b'])
+        for bad in (['a', 'a'], [], ['a', 'b', 'c'], ['../x'], 'ab'):
+            config['instagramAccounts'] = bad
+            path.write_text(json.dumps(config))
+            with self.assertRaisesRegex(ValueError, 'invalid_instagram_accounts'):
+                monitor_module.private_config(path)
+
+    def test_upgrade_moves_single_account_backoff_to_account_a(self):
+        self.m.state.update(sourceStatus='auth_required', retryNotBefore=self.now+3600, nextPoll=self.now+3600)
+        self.m.state.pop('instagramAccounts');self.m.save()
+        restart = Monitor(self.path, {'pushMode': 'push_only', 'instagramAccounts': ['a', 'b']}, clock=lambda: self.now)
+        self.addCleanup(restart.db.close)
+        self.assertEqual(restart.state['instagramAccounts']['a']['status'], 'auth_required')
+        self.assertEqual(restart.state['instagramAccounts']['b']['status'], 'active')
+        self.push(1)
+        self.assertTrue(restart.reserve_poll())
+        self.assertEqual(restart.state['reservedAccount'], 'b')
+
     def baseline(self):
         self.m.config['pushMode'] = 'pilot'
         self.push(1)
@@ -720,6 +863,22 @@ class MonitorTests(unittest.TestCase):
         self.now += 600;self.m.reserve_poll()
         self.assertFalse(self.m.state['pushReceiver']['fresh'])
         self.assertFalse(self.m.state['pushReceiver']['connected'])
+
+    def test_outbox_progress_exports_each_destination_with_fixed_fields(self):
+        self.baseline()
+        self.m.record(self.result())
+        self.m.flush(lambda c,p:{'status':'partial','targets':{
+            'main':{'status':'confirmed','messageId':'1','error':''},
+            'beeper':{'status':'held','error':'upstream_http_400','messageId':''},
+            'discord':{'status':'pending','error':'raw provider text: <b>no</b>'},
+            'other':{'status':'confirmed'}}}, self.media)
+        self.m.update_outbox_progress()
+        item, = self.m.state['outboxProgress']['items']
+        self.assertEqual(item['slug'], 'pQg-teatro')
+        self.assertEqual(item['storyId'], '4004391581161830448')
+        self.assertEqual(item['targets'], {'main':{'status':'confirmed','error':''},
+            'beeper':{'status':'held','error':'upstream_http_400'},
+            'discord':{'status':'pending','error':''}})
 
     def test_storage_network_does_not_block_story_collection_or_once_return(self):
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()

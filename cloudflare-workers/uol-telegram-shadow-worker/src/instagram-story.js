@@ -398,7 +398,8 @@ export class InstagramStoryInbox {
   }
 
   monitorStatus() {
-    const value = this.sql("SELECT value FROM metadata WHERE key = 'instagram_monitor_status'").toArray()[0]?.value;
+    const value = this.monitorCache ??
+      this.sql("SELECT value FROM metadata WHERE key = 'instagram_monitor_status'").toArray()[0]?.value;
     if (!value) return { sourceStatus: "unreported", healthy: false, stale: true, observedAt: "", lastSuccessAt: "", reason: "" };
     const monitor = JSON.parse(value);
     const stale = this.now().getTime() - Date.parse(monitor.observedAt) > 30 * 60_000;
@@ -420,8 +421,18 @@ export class InstagramStoryInbox {
     }
     const monitor = { sourceStatus: payload.sourceStatus, observedAt: new Date(observed).toISOString(),
       lastSuccessAt: success === null ? "" : new Date(success).toISOString(), reason: payload.reason || "" };
-    this.sql(`INSERT INTO metadata(key, value) VALUES ('instagram_monitor_status', ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value`, JSON.stringify(monitor));
+    // O monitor da Oracle manda sinal a cada coleta. Status e motivo novos vão ao
+    // disco na hora; o mesmo estado só regrava o carimbo a cada 10 min (o aviso de
+    // monitor parado espera 30 min). Entre gravações vale a cópia em memória.
+    const serialized = JSON.stringify(monitor);
+    const sameState = previous.sourceStatus === monitor.sourceStatus && previous.reason === monitor.reason;
+    const persistedAt = Number(this.monitorPersistedAt || 0);
+    if (!sameState || !persistedAt || observed - persistedAt >= 10 * 60_000) {
+      this.sql(`INSERT INTO metadata(key, value) VALUES ('instagram_monitor_status', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value`, serialized);
+      this.monitorPersistedAt = observed;
+    }
+    this.monitorCache = serialized;
     const changed = previous.sourceStatus !== monitor.sourceStatus;
     const failure = ["auth_required", "rate_limited"].includes(monitor.sourceStatus);
     const recovered = ["auth_required", "rate_limited", "unknown"].includes(previous.sourceStatus) &&

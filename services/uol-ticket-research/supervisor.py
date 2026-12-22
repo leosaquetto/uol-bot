@@ -3,6 +3,7 @@ import argparse
 from contextlib import closing
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,15 @@ PHONE_SILENCE_SECONDS = 72 * 3600
 # Rejections of the server receiver stop mattering after a quiet week.
 REJECTION_QUIET_SECONDS = 7 * 86400
 # Sparse sources: one observation newer than the failure is the whole evidence.
-SINGLE_EVIDENCE = ('phone_silent', 'push_rejections')
+SINGLE_EVIDENCE = ('phone_silent', 'push_rejections', 'code_drift', 'code_drift_unchecked')
 MAX_ATTEMPTS = 20
+# Avisos na hora só para o que pede ação do dono ou impede entrega (dono, 10/12/2026: "acho eles chatíssimos").
+# O resto (métricas, cota, Story recusado, coletas do Instagram, código diferente do main) vai num resumo diário
+# às DIGEST_HOUR_UTC (09h BRT), com o que abriu, o que fechou e o que continua aberto.
+IMMEDIATE_PREFIXES = ('service:', 'monitor_loop', 'push_blocked', 'instagram_auth', 'delivery_backlog',
+                      'capacity:', 'oracle_disk', 'credential:')
+DIGEST_HOUR_UTC = 12
+DIGEST_MAX_LINES = 40
 RESERVED_ATTEMPTS = 5
 MAX_OUTBOX = 100
 RECOVERY_SECONDS = 300
@@ -38,6 +46,23 @@ PUSH_SAMPLE_GAP_SECONDS = 900
 # UTC rollover grace: matches the Worker's 45-minute window after 00:00 UTC
 # while waiting for the first 15-minute Analytics collection of the new day.
 METRICS_ROLLOVER_GRACE_SECONDS = 45 * 60
+# Self-healing Cloudflare conditions (metrics sampling hiccup, optional work deferred by the
+# quota guard) only notify after this many continuous seconds; shorter blips recover by themselves.
+SUSTAINED_SECONDS = {'metrics_failed': 3600, 'quota_deferred': 7200}
+# Story destinations in the Worker receipt, with the names the owner knows them by.
+STORY_TARGET_LABELS = {'main': 'Telegram', 'canal2': 'Canal 2', 'discord': 'Discord', 'beeper': 'WhatsApp'}
+STORY_DONE_STATUSES = ('confirmed', 'skipped', 'expired')
+# Installed code compared with the public main branch once a day (three small GETs).
+DRIFT_SOURCES = (('/opt/uol-instagram-monitor', 'services/uol-ticket-research'),
+                 ('/opt/beeper-preview-gateway/src', 'services/beeper-preview-gateway/src'),
+                 ('/opt/saquetto-drops/src', 'services/saquetto-drops/src'))
+DRIFT_TREE_URL = 'https://api.github.com/repos/leosaquetto/uol-bot/git/trees/main:{}'
+DRIFT_FILE = re.compile(r'[A-Za-z0-9_.-]{1,80}\.(?:py|js|mjs|cjs)')
+DRIFT_CHECK_SECONDS = 86400
+DRIFT_RETRY_SECONDS = 3600
+# A merge is normally installed the same day; only a difference older than this is reported.
+DRIFT_GRACE_SECONDS = 86400
+DRIFT_UNCHECKED_SECONDS = 3 * 86400
 PUSH_REJECTION_KEYS = frozenset({
     'frames_rejected_' + reason for reason in
     ('type', 'size', 'json', 'shape', 'hello', 'ready', 'channel', 'version', 'data')
@@ -89,6 +114,106 @@ def metric_fresh(observed_at, observed_day, now, allow_rollover=False):
             and 0 <= since_midnight <= METRICS_ROLLOVER_GRACE_SECONDS
             and observed_at <= midnight
             and midnight - observed_at <= 1800)
+def instagram_accounts(status):
+    """Per-account state written by the monitor; empty for the old single-account status."""
+    accounts = status.get('instagramAccounts')
+    if not isinstance(accounts, dict):
+        return {}
+    return {key: value for key, value in sorted(accounts.items())
+            if isinstance(key, str) and re.fullmatch(r'[a-z]', key) and isinstance(value, dict)}
+
+
+def account_label(account):
+    return 'conta ' + account.upper()
+
+
+def account_summary(status):
+    """Small panel line per account: state, reads and when it last read."""
+    return {key: {'status': value.get('status') if value.get('status') in ('active', 'auth_required') else 'unknown',
+                  'reason': str(value.get('reason') or '')[:48], 'reads': value.get('reads', 0),
+                  'lastSuccessAt': value.get('lastSuccessAt'), 'failedAt': value.get('failedAt'),
+                  'recoveredAt': value.get('recoveredAt')}
+            for key, value in instagram_accounts(status).items()}
+
+
+def story_items(progress):
+    """Per-destination Story rows exported by the monitor, or None when it does not export them."""
+    items = progress.get('items')
+    if not isinstance(items, list):
+        return None
+    valid = []
+    for item in items:
+        if (isinstance(item, dict) and isinstance(item.get('storyId'), str)
+                and re.fullmatch(r'[0-9A-Za-z_]{1,40}', item['storyId'])
+                and isinstance(item.get('targets'), dict)):
+            valid.append(item)
+    return valid
+
+
+def story_label(item):
+    slug = item.get('slug')
+    return slug if isinstance(slug, str) and re.fullmatch(r'[A-Za-z0-9-]{1,80}', slug) else 'sem link'
+
+
+def target_state(target):
+    """done, refused (the Worker will not try again) or waiting."""
+    if not isinstance(target, dict):
+        return 'waiting'
+    status, error = target.get('status'), str(target.get('error') or '')
+    if status in STORY_DONE_STATUSES:
+        return 'done'
+    if status == 'held' and (re.fullmatch(r'upstream_http_[0-9]{3}', error) or error == 'retry_limit_reached'):
+        return 'refused'
+    return 'waiting'
+
+
+def targets_in(item, state):
+    return [name for name in STORY_TARGET_LABELS
+            if name in item['targets'] and target_state(item['targets'][name]) == state]
+
+
+def refusal_reason(target):
+    error = str((target or {}).get('error') or '')
+    if re.fullmatch(r'upstream_http_[0-9]{3}', error):
+        return 'HTTP ' + error[-3:]
+    return 'tentativas esgotadas'
+
+
+def labels(names):
+    names = [STORY_TARGET_LABELS[name] for name in names]
+    return names[0] if len(names) == 1 else ', '.join(names[:-1]) + ' e ' + names[-1]
+
+
+def refusal_message(item, refused):
+    confirmed = [name for name in STORY_TARGET_LABELS
+                 if (item['targets'].get(name) or {}).get('status') == 'confirmed']
+    reasons = sorted({refusal_reason(item['targets'][name]) for name in refused})
+    text = ('Stories: ' + labels(refused) + (' recusou' if len(refused) == 1 else ' recusaram') + ' o Story '
+            + story_label(item) + ' (' + ', '.join(reasons) + ') e o Worker não tenta de novo. ')
+    text += ('Já saiu no ' + labels(confirmed) + '. ') if confirmed else 'Nenhum outro destino confirmou ainda. '
+    return text + 'Conferir o serviço desse destino na Oracle.'
+
+
+def git_blob_sha(path):
+    data = Path(path).read_bytes()
+    return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+
+
+def fetch_tree(repo_dir):
+    """Blob SHAs of one directory of the public main branch; no credential is sent."""
+    request = urllib.request.Request(DRIFT_TREE_URL.format(repo_dir), headers={
+        'User-Agent': 'uol-oracle-supervisor', 'Accept': 'application/vnd.github+json'})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        body = response.read(1024 * 1024 + 1)
+    if len(body) > 1024 * 1024:
+        raise ValueError('tree_limit')
+    tree = json.loads(body)
+    if tree.get('truncated') or not isinstance(tree.get('tree'), list):
+        raise ValueError('tree_incomplete')
+    return {entry['path']: entry['sha'] for entry in tree['tree']
+            if isinstance(entry, dict) and entry.get('type') == 'blob'
+            and isinstance(entry.get('path'), str) and isinstance(entry.get('sha'), str)
+            and DRIFT_FILE.fullmatch(entry['path']) and not entry['path'].startswith('test')}
 
 
 def private_json(path, maximum=1024 * 1024):
@@ -178,9 +303,10 @@ def publish(payload, destination):
         def redirect_request(self, *args, **kwargs):
             return None
     body = ''.join(char for char in payload['message'] if char == '\n' or char.isprintable())[:3000]
-    envelope = {'id': 'uol-supervisor-' + payload['id'], 'source': 'saquettoos', 'title': 'UOL - supervisao',
+    title = payload.get('title') or 'UOL - supervisao'
+    envelope = {'id': 'uol-supervisor-' + payload['id'], 'source': 'saquettoos', 'title': title,
                 'body': body, 'route': 'saquettoOS://home'}
-    message = {'topic': destination['topic'], 'title': 'UOL - supervisao',
+    message = {'topic': destination['topic'], 'title': title,
                'priority': 4 if payload['critical'] else 3,
                'message': json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))}
     headers = {'Content-Type': 'application/json', 'User-Agent': 'UOLOperations/1.0'}
@@ -248,6 +374,10 @@ class Supervisor:
         atomic_json(self.path, self.state)
 
     def collect(self):
+        try:
+            self.update_drift(self.clock())
+        except Exception:
+            pass  # The comparison never blocks the delivery checks.
         return {'units': {name: unit_state(name) for name in SERVICES},
                 'status': read_optional(self.directory / 'status.json'),
                 'loop': read_optional(self.directory / 'loop-heartbeat.json'),
@@ -268,6 +398,23 @@ class Supervisor:
         self.state['pushDownSince'] = iso(since)
         self.state['pushDownLastSeen'] = iso(now)
         return since
+
+    def sustained_since(self, key, bad, now):
+        """Start of the current continuous run of bad samples for key; a good sample or a gap restarts it."""
+        runs = self.state.setdefault('badRuns', {})
+        if not bad:
+            runs.pop(key, None)
+            return None
+        run = runs.get(key) or {}
+        since, last = instant(run.get('since')), instant(run.get('lastSeen'))
+        if since is None or last is None or not 0 <= now - last <= PUSH_SAMPLE_GAP_SECONDS:
+            since = now
+        runs[key] = {'since': iso(since), 'lastSeen': iso(now)}
+        return since
+
+    def long_enough(self, key, bad, now):
+        since = self.sustained_since(key, bad, now)
+        return since is not None and now - since >= SUSTAINED_SECONDS[key]
 
     def evaluate(self, sources, now):
         issues = {}
@@ -317,19 +464,48 @@ class Supervisor:
             self.state['pushSettlementExhaustedSeen'] = exhausted
         if settlement.get('status') == 'unresolved' or new_exhaustion:
             add('push_settlement', 'Instagram push: tentativas do sinal terminaram sem confirmar o Story esperado. Nenhum polling foi reativado.')
-        if status.get('sourceStatus') == 'auth_required':
-            add('instagram_auth', 'Instagram: sessão exige autenticação. Backoff preservado.', True)
+        accounts = instagram_accounts(status)
+        if len(accounts) > 1:
+            # One alert per fallen account, at once, saying which one fell and which keeps reading.
+            up = [key for key, value in accounts.items() if value.get('status') == 'active']
+            for key, value in accounts.items():
+                if value.get('status') != 'auth_required':
+                    continue
+                fell = ('foi suspensa' if value.get('reason') == 'account_suspended'
+                        else 'pediu verificação (por exemplo, "não sou robô")')
+                follow = ('A ' + ' e a '.join(account_label(item) for item in up) + ' segue lendo os Stories sozinha. '
+                          if up else 'Nenhuma conta está lendo os Stories agora; confira-os à mão. ')
+                add('instagram_auth:' + key, 'Instagram: a ' + account_label(key) + ' ' + fell + '. ' + follow
+                    + 'Resolva no app do Instagram com ela: no próximo aviso do atalho (no máximo a cada 30 min) '
+                    'ela tenta de novo e volta ao revezamento.', True)
+        if status.get('sourceStatus') == 'auth_required' and len(accounts) > 1:
+            add('instagram_auth', 'Instagram: todas as contas que leem os Stories caíram. Nenhum Story é lido até uma '
+                'voltar; confira os Stories à mão.', True)
+        elif status.get('sourceStatus') == 'auth_required':
+            if (status.get('lastResult') or {}).get('reason') == 'account_suspended':
+                add('instagram_auth', 'Instagram: a conta que lê os Stories foi suspensa. Nenhum Story é lido até você '
+                    'abrir a conta e resolver; confira os Stories à mão.', True)
+            else:
+                add('instagram_auth', 'Instagram: sessão exige autenticação. Backoff preservado.', True)
         last_success = instant(status.get('lastSuccessAt'))
         if (status.get('sourceStatus') not in ('found', 'empty', 'starting', 'budget_wait', 'auth_required')
                 and status.get('failures', 0) >= 3
                 and (last_success is None or now - last_success > 600)):
             add('instagram_collection', 'Instagram: três coletas falharam sem confirmação recente. Estado desconhecido; ausência de Stories não foi comprovada.')
         progress = status.get('outboxProgress') or {}
-        pending = progress.get('pending', 0) + progress.get('inFlight', 0)
+        items = story_items(progress)
+        for item in items or []:
+            refused = targets_in(item, 'refused')
+            if refused:
+                # A refusal is final for this Story: say once what failed and where, not "pending" for a day.
+                add('delivery_refused:' + item['storyId'], refusal_message(item, refused), True)
+        pending, waiting = self.waiting_stories(progress)
         if pending:
             self.state.setdefault('backlogObservedAt', iso(now))
             last_progress = instant(progress.get('lastProgressAt'))
-            oldest = progress.get('oldestPendingEpoch')
+            known = [item['firstSeenEpoch'] for item in waiting
+                     if isinstance(item.get('firstSeenEpoch'), (int, float))]
+            oldest = min(known) if known and len(waiting) == pending else progress.get('oldestPendingEpoch')
             if not isinstance(oldest, (int, float)) or oldest > now + 60:
                 oldest = instant(progress.get('oldestPendingAt'))
             if oldest is None or oldest > now + 60:
@@ -338,7 +514,7 @@ class Supervisor:
                 last_progress = None
             since = max(oldest, last_progress or 0)
             if now - since > 900:
-                add('delivery_backlog', 'Ingressos: entrega pendente há mais de 15 minutos sem progresso; verificar backoff e recibos.', True)
+                add('delivery_backlog', self.backlog_message(waiting), True)
         elif 'pending' in progress:
             self.state.pop('backlogObservedAt', None)
         usage = sources.get('usage', {})
@@ -350,12 +526,12 @@ class Supervisor:
         published_day = iso(published_at)[:10] if published_at is not None else None
         if now - started >= 1800 and not metric_fresh(published_at, published_day, now, allow_rollover=True):
             add('metrics_unpublished', 'Cloudflare: Worker sem ingestão de métricas confirmada há mais de 30 minutos; amostra local não comprova recebimento.', True)
-        if usage.get('lastOutcome') == 'failed':
-            reason = usage.get('lastError')
-            if reason in ('analytics_unavailable', 'ingestion_unavailable', 'configuration_unavailable'):
-                add('metrics_failed', 'Cloudflare: observação ou publicação de métricas falhou; última amostra preservada.')
+        failed_now = (usage.get('lastOutcome') == 'failed' and usage.get('lastError') in
+                      ('analytics_unavailable', 'ingestion_unavailable', 'configuration_unavailable'))
+        if self.long_enough('metrics_failed', failed_now, now):
+            add('metrics_failed', 'Cloudflare: observação ou publicação de métricas falhou; última amostra preservada.')
         budget = usage.get('budgetState') or {}
-        if budget.get('optionalWorkDeferred'):
+        if self.long_enough('quota_deferred', bool(budget.get('optionalWorkDeferred')), now):
             add('quota_deferred', 'Cloudflare: pesquisas extras e enriquecimentos adiados; descoberta principal e entregas preservadas.', True)
         for dimension in budget.get('warnings') or []:
             if isinstance(dimension, str) and dimension in ('rowsWritten', 'rowsRead', 'duration',
@@ -368,6 +544,15 @@ class Supervisor:
         disk = sources.get('disk')
         if disk and disk.f_blocks and disk.f_bavail / disk.f_blocks < 0.2:
             add('oracle_disk', 'Oracle: menos de 20% do volume disponível.', True)
+        drifted, unchecked = self.drift_findings(now)
+        if drifted:
+            names = [name.rsplit('/', 1)[-1] for name in drifted]
+            add('code_drift', 'Oracle: ' + str(len(drifted)) + ' arquivo(s) instalado(s) diferente(s) do main há mais de '
+                'um dia (' + ', '.join(names[:5]) + ('…' if len(names) > 5 else '') + '). Instalar a versão do main '
+                'com backup e hash.')
+        if unchecked:
+            add('code_drift_unchecked', 'Oracle: há três dias sem conseguir comparar o código instalado com o main '
+                '(GitHub inacessível). A comparação segue tentando a cada hora.')
         for entry in self.config.get('credentialExpiries', []):
             remaining = instant(entry['expiresAt']) - now
             level = 'expired' if remaining <= 0 else '48h' if remaining <= 48 * 3600 else '7d' if remaining <= 7 * 86400 else None
@@ -377,6 +562,67 @@ class Supervisor:
                         '7d': 'Token Analytics vence em até sete dias; preparar renovação.'}[level]
                 add('credential:' + entry['name'] + ':' + level, text, level != '7d')
         return issues
+
+    @staticmethod
+    def waiting_stories(progress):
+        """(count, rows) of Stories still waiting for a retry; refused or finished ones do not count."""
+        items = story_items(progress)
+        pending = progress.get('pending', 0) + progress.get('inFlight', 0)
+        if not isinstance(pending, int) or pending < 0:
+            pending = 0
+        if items is None:
+            return pending, []
+        waiting = [item for item in items if targets_in(item, 'waiting')
+                   or not any(target_state(target) != 'waiting' for target in item['targets'].values())]
+        # Rows beyond the exported bound are unknown and stay counted as waiting.
+        return len(waiting) + max(0, pending - len(items)), waiting
+
+    @staticmethod
+    def backlog_message(waiting):
+        if not waiting:
+            return 'Stories: entrega parada há mais de 15 minutos; conferir o outbox do monitor na Oracle.'
+        first = waiting[0]
+        names = targets_in(first, 'waiting') or [name for name in STORY_TARGET_LABELS if name in first['targets']]
+        where = ('no ' + labels(names)) if names else 'em todos os destinos'
+        more = ' e mais ' + str(len(waiting) - 1) + ' Story(s)' if len(waiting) > 1 else ''
+        return ('Stories: o Story ' + story_label(first) + more + ' está parado há mais de 15 minutos ' + where
+                + '. O Worker ainda vai tentar de novo; se não andar, conferir esse destino.')
+
+    def update_drift(self, now, fetch=None, sources=DRIFT_SOURCES):
+        """Once a day, record installed files that differ from main; failures retry hourly, forever."""
+        drift = self.state.setdefault('codeDrift', {'files': {}})
+        attempted = instant(drift.get('attemptedAt'))
+        checked = instant(drift.get('checkedAt'))
+        if checked is not None and 0 <= now - checked < DRIFT_CHECK_SECONDS:
+            return
+        if attempted is not None and 0 <= now - attempted < DRIFT_RETRY_SECONDS:
+            return
+        drift['attemptedAt'] = iso(now)
+        fetch = fetch or fetch_tree
+        different = {}
+        try:
+            for installed_dir, repo_dir in sources:
+                for name, sha in fetch(repo_dir).items():
+                    path = Path(installed_dir) / name
+                    if path.is_file() and not path.is_symlink() and path.stat().st_size <= 5 * 1024 * 1024:
+                        if git_blob_sha(path) != sha:
+                            different[repo_dir + '/' + name] = True
+        except Exception:
+            drift['lastError'] = 'fetch_failed'
+            drift.setdefault('failingSince', iso(now))
+            return
+        previous = drift.get('files') or {}
+        drift['files'] = {name: previous.get(name) or iso(now) for name in sorted(different)}
+        drift['checkedAt'] = iso(now)
+        drift.pop('lastError', None)
+        drift.pop('failingSince', None)
+
+    def drift_findings(self, now):
+        drift = self.state.get('codeDrift') or {}
+        old = sorted(name for name, since in (drift.get('files') or {}).items()
+                     if instant(since) is not None and now - instant(since) >= DRIFT_GRACE_SECONDS)
+        failing = instant(drift.get('failingSince'))
+        return old, failing is not None and now - failing >= DRIFT_UNCHECKED_SECONDS
 
     def can_recover(self, key, sources, now):
         """Missing/unreadable state is never affirmative evidence of recovery."""
@@ -423,12 +669,24 @@ class Supervisor:
                     and count >= self.state.get('pushSettlementExhaustedSeen', 0))
         if key in ('instagram_auth', 'instagram_collection'):
             return status.get('sourceStatus') in ('found', 'empty')
+        if key.startswith('instagram_auth:'):
+            return (instagram_accounts(status).get(key.split(':', 1)[1]) or {}).get('status') == 'active'
         if key == 'delivery_backlog':
             progress = status.get('outboxProgress') or {}
             if 'pending' not in progress:
                 return False
             last = instant(progress.get('lastProgressAt'))
-            return progress['pending'] + progress.get('inFlight', 0) == 0 or (last is not None and -60 <= now - last <= 900)
+            return self.waiting_stories(progress)[0] == 0 or (last is not None and -60 <= now - last <= 900)
+        if key.startswith('delivery_refused:'):
+            items = story_items(status.get('outboxProgress') or {})
+            story = key.split(':', 1)[1]
+            # Delivered or expired Stories leave the export; a missing export proves nothing.
+            return items is not None and not any(item['storyId'] == story and targets_in(item, 'refused')
+                                                 for item in items)
+        if key == 'code_drift':
+            return not self.drift_findings(now)[0]
+        if key == 'code_drift_unchecked':
+            return not self.drift_findings(now)[1]
         sample = usage.get('lastSample') or {}
         seen = instant(sample.get('observedAt'))
         metrics_fresh = metric_fresh(seen, sample.get('day'), now, allow_rollover=False)
@@ -460,16 +718,40 @@ class Supervisor:
                                         for entry in self.config.get('credentialExpiries', []))
         return False
 
-    def queue(self, changes, now):
+    def collect_digest(self, lines, now):
+        """Accumulate non-urgent lines; once a day after DIGEST_HOUR_UTC queue one summary, if there is anything."""
+        pending = self.state.setdefault('digest', [])
+        pending.extend(lines)
+        del pending[:-DIGEST_MAX_LINES]
+        moment = dt.datetime.fromtimestamp(now, dt.timezone.utc)
+        day = moment.strftime('%Y-%m-%d')
+        if moment.hour < DIGEST_HOUR_UTC or self.state.get('digestDay') == day:
+            return
+        self.state['digestDay'] = day
+        still = [str(item.get('message', key))[:160] for key, item in self.state['incidents'].items()
+                 if item.get('active') and not (item.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES))]
+        if not pending and not still:
+            return
+        summary = []
+        if pending:
+            summary.append('Nas últimas 24 h:')
+            summary.extend('• ' + line for line in dict.fromkeys(pending))
+        if still:
+            summary.append('Ainda aberto (nada a fazer agora):')
+            summary.extend('• ' + line for line in still[:10])
+        self.queue([(line, False) for line in summary], now, title='UOL: resumo do dia (Oracle)')
+        self.state['digest'] = []
+
+    def queue(self, changes, now, title='UOL - supervisao'):
         self.recover_reservations()
         if not changes:
             return
         # One bounded message per run; each line is generated from fixed labels.
         lines = [line for line, _ in changes]
-        message = ('UOL — supervisão\n' + '\n'.join(lines))[:1800]
+        message = '\n'.join(lines)[:1800]
         while len(message.encode('utf-8')) > 3500:
             message = message[:-1]
-        self.state['outbox'].append({'id': uuid.uuid4().hex, 'message': message,
+        self.state['outbox'].append({'id': uuid.uuid4().hex, 'message': message, 'title': title,
             'critical': any(priority for _, priority in changes), 'createdAt': iso(now),
             'due': now, 'attempts': 0, 'outcome': 'pending'})
         if len(self.state['outbox']) > MAX_OUTBOX:
@@ -517,10 +799,21 @@ class Supervisor:
         if key.startswith('push_') or key.startswith('capacity:'):
             seen = push.get('observedEpoch')
             return seen if isinstance(seen, (int, float)) and -60 <= now - seen <= 600 else None
+        if key == 'instagram_auth' and status.get('sourceStatus') in ('found', 'empty'):
+            # Push-only reads come hours apart: the last good read stays valid evidence
+            # while nothing failed after it (10/12/2026: the alert never closed).
+            seen = instant(status.get('lastSuccessAt'))
+            return seen if seen is not None and seen <= now + 60 else None
         if key in ('instagram_auth', 'instagram_collection'):
             seen = instant(status.get('lastSuccessAt'))
             return seen if seen is not None and -60 <= now - seen <= 1800 else None
-        if key in ('delivery_backlog', 'push_settlement'):
+        if key.startswith('instagram_auth:'):
+            account = instagram_accounts(status).get(key.split(':', 1)[1]) or {}
+            seen = instant(account.get('lastSuccessAt')) if account.get('status') == 'active' else None
+            return seen if seen is not None and -60 <= now - seen <= 1800 else None
+        if key in ('code_drift', 'code_drift_unchecked'):
+            return instant((self.state.get('codeDrift') or {}).get('checkedAt'))
+        if key in ('delivery_backlog', 'push_settlement') or key.startswith('delivery_refused:'):
             seen = instant(sources.get('loop', {}).get('loopAliveAt') or status.get('loopAliveAt'))
             return seen if seen is not None and -60 <= now - seen <= 300 else None
         if key == 'metrics_unpublished':
@@ -537,7 +830,9 @@ class Supervisor:
                 or failed is None or evidence <= failed):
             old.pop('recovery', None)
             return False
-        if key in SINGLE_EVIDENCE or key == 'push_settlement' and self.phone_batch(sources):
+        # One successful read by that very account proves it is back.
+        if (key in SINGLE_EVIDENCE or key.startswith('instagram_auth:')
+                or key == 'push_settlement' and self.phone_batch(sources)):
             return True
         recovery = old.get('recovery') or {}
         checked = instant(recovery.get('lastCheckedAt'))
@@ -545,7 +840,8 @@ class Supervisor:
         if checked is None or since is None or not 0 <= now - checked <= RECOVERY_MAX_GAP:
             recovery = {'since': iso(now), 'lastEvidenceAt': iso(evidence), 'observations': 1}
             since = now
-        elif evidence > (instant(recovery.get('lastEvidenceAt')) or 0):
+        elif evidence > (instant(recovery.get('lastEvidenceAt')) or 0) or key == 'instagram_auth':
+            # For authentication each clean check counts: a new read is not due without a signal.
             recovery['lastEvidenceAt'] = iso(evidence)
             recovery['observations'] = recovery.get('observations', 0) + 1
         recovery['lastCheckedAt'] = iso(now)
@@ -556,10 +852,10 @@ class Supervisor:
         now = self.clock()
         sources = sources if sources is not None else self.collect()
         issues = self.evaluate(sources, now)
-        changes = []
+        changes, digest = [], []
         previous_run = instant(self.state.get('lastRunAt'))
         if previous_run is not None and now - previous_run > 600:
-            changes.append(('Supervisão retomada após intervalo sem execução; causa da interrupção não determinada.', True))
+            digest.append('A supervisão ficou parada por um tempo e voltou.')
         previous = self.state['incidents']
         for key, issue in issues.items():
             old = previous.get(key, {})
@@ -572,20 +868,23 @@ class Supervisor:
                     old = dict(sibling)
                     sibling.update(active=False, recoveredAt=iso(now), supersededBy=key)
                     previous[key] = old
+            immediate = issue['critical'] and key.startswith(IMMEDIATE_PREFIXES)
             if not old.get('active'):
-                changes.append(('ALERTA: ' + issue['message'], issue['critical']))
+                if immediate:
+                    changes.append((issue['message'], True))
+                else:
+                    digest.append('Abriu: ' + issue['message'])
                 old = previous[key] = {**issue, 'active': True, 'openedAt': iso(now),
                                        'lastNoticeAt': iso(now), 'criticalQueued': bool(issue['critical'])}
             else:
                 # Legacy active incidents already produced their initial alert.
                 old.setdefault('criticalQueued', bool(old.get('critical')))
                 noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
-                if issue['critical'] and not old['criticalQueued']:
-                    changes.append(('ALERTA: ' + issue['message'], True))
+                if immediate and not old['criticalQueued']:
+                    changes.append((issue['message'], True))
                     old.update(criticalQueued=True, lastNoticeAt=iso(now))
-                elif noticed is not None and now - noticed >= REMINDER_SECONDS:
-                    changes.append(('AINDA ABERTO desde ' + str(old.get('openedAt', ''))[:10] + ': ' + issue['message'],
-                                    issue['critical']))
+                elif immediate and noticed is not None and now - noticed >= REMINDER_SECONDS:
+                    changes.append(('Continua desde ' + str(old.get('openedAt', ''))[:10] + ': ' + issue['message'], True))
                     old['lastNoticeAt'] = iso(now)
                 old.update(issue)
             old['lastFailureAt'] = iso(now)
@@ -595,21 +894,27 @@ class Supervisor:
                 if not self.stable_recovery(old, key, sources, now):
                     # The condition stopped showing but nothing proved it recovered: it is still open.
                     noticed = instant(old.get('lastNoticeAt') or old.get('openedAt'))
-                    if not old.get('recovery') and noticed is not None and now - noticed >= REMINDER_SECONDS:
-                        changes.append(('SEM CONFIRMAÇÃO DE RECUPERAÇÃO desde ' + str(old.get('openedAt', ''))[:10] + ': '
-                                        + str(old.get('message', key))[:200], bool(old.get('critical'))))
+                    if (old.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES) and not old.get('recovery')
+                            and noticed is not None and now - noticed >= REMINDER_SECONDS):
+                        changes.append(('Sem confirmação de que resolveu, desde ' + str(old.get('openedAt', ''))[:10] + ': '
+                                        + str(old.get('message', key))[:200], True))
                         old['lastNoticeAt'] = iso(now)
                     continue
-                if key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
-                    changes.append(('ENCERRADO: o receptor do servidor está há 7 dias sem novos descartes. Isso não '
-                                    'comprova que ele receba Stories.', False))
+                if key.startswith('delivery_refused:'):
+                    digest.append('Fechou: o Story recusado saiu da fila do monitor (entregue ou expirado).')
+                elif key == 'code_drift':
+                    digest.append('Fechou: o código instalado na Oracle voltou a ser igual ao main.')
+                elif key == 'push_rejections' and self.rejections_quiet(sources.get('push', {}), now):
+                    digest.append('Fechou: o receptor do servidor está há 7 dias sem novos descartes.')
+                elif old.get('criticalQueued') and key.startswith(IMMEDIATE_PREFIXES):
+                    changes.append(('Resolvido: ' + str(old.get('message', key))[:200], True))
                 else:
-                    changes.append(('RECUPERADO: ' + key.split(':', 1)[0] + ' voltou a apresentar evidência de funcionamento.', True))
+                    digest.append('Fechou: ' + str(old.get('message', key))[:200])
                 old.update(active=False, recoveredAt=iso(now))
         # First proof that the server receiver delivers a Story on its own.
         served = (sources.get('push', {}).get('signals') or {}).get('serverStories')
         if type(served) is int and served > self.state.get('nativeStoriesSeen', 0):
-            changes.append(('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.', True))
+            digest.append('O receptor do servidor recebeu um aviso de Story do Clube UOL sem depender do iPhone.')
             self.state['nativeStoriesSeen'] = served
         self.state.pop('serverStoriesSeen', None)  # counted phone hints by mistake on 30/11
         # Retain only current incidents and recent recoveries; the notification
@@ -617,6 +922,7 @@ class Supervisor:
         self.state['incidents'] = {key: value for key, value in previous.items()
             if value.get('active') or now - (instant(value.get('recoveredAt')) or now) < 30 * 86400}
         self.queue(changes, now)
+        self.collect_digest(digest, now)
         self.state['lastRunAt'] = iso(now)
         self.state['publicationAttempts'] = [x for x in self.state['publicationAttempts'] if x > now - 86400]
         self.save()
@@ -624,7 +930,8 @@ class Supervisor:
             self.flush()
         return {'activeIncidents': sum(bool(x.get('active')) for x in previous.values()),
                 'pendingNotices': sum(x['outcome'] == 'pending' for x in self.state['outbox']),
-                'attempts24h': len(self.state['publicationAttempts'])}
+                'attempts24h': len(self.state['publicationAttempts']),
+                'instagramAccounts': account_summary(sources.get('status') or {})}
 
     def flush(self):
         self.recover_reservations()

@@ -1255,7 +1255,7 @@ describe("UOL Worker no runtime Cloudflare", () => {
       expect(state.storage.sql.exec(
         "SELECT last_seen_at FROM offers WHERE id = ?",
         card.id,
-      ).one().last_seen_at).toBe("2026-09-03T14:41:00.000Z");
+      ).one().last_seen_at).toBe("2026-09-03T14:40:00.000Z"); // toque a cada 60 min (OFFER_ROW_LAST_SEEN_TOUCH_MINUTES)
     });
   });
 
@@ -2608,6 +2608,15 @@ describe("UOL Worker no runtime Cloudflare", () => {
         secondaryPending: 0,
       },
     });
+    // Public and credential-free: only short error codes and timings per source.
+    expect(readiness.sources).toEqual({
+      api: { lastError: expect.any(String), lastSuccessAt: expect.any(String), lastElapsedMs: expect.any(Number) },
+      ticketListing: {
+        lastError: expect.any(String), lastSuccessAt: expect.any(String),
+        lastElapsedMs: expect.any(Number), failureStreak: expect.any(Number),
+      },
+    });
+    expect(readiness.sources.api.lastError).toMatch(/^[a-z0-9_]{0,60}$/);
 
     const healthResponse = await exports.default.fetch("https://worker.test/health");
     expect(healthResponse.status).toBe(503);
@@ -2729,7 +2738,7 @@ describe("UOL Worker no runtime Cloudflare", () => {
           withinFreeTier: false,
           components: {
             sourceObservations: 170 * 96,
-            offerTouches: 170 * 96,
+            offerTouches: 170 * 24, // toque das ofertas a cada 60 min
           },
         },
       });

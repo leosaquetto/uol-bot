@@ -73,7 +73,7 @@ test('native SHA-256 matches node crypto across UTF-8, block boundaries and the 
 test('metadata discovery downloads no code and writes no installed or private file', async () => {
   const h = harness(); const result = await h.context.checkHunterUpdate();
   assert.equal(result.status, 'available'); assert.equal(result.manifest.version, '5.8.0');
-  assert.equal(h.calls.length, 1); assert.match(h.calls[0].url, /\/main\/stories-hunter\/releases\/stable\.json$/);
+  assert.equal(h.calls.length, 1); assert.match(h.calls[0].url, /\/uol-hunter-releases\/main\/releases\/stable\.json$/);
   assert.equal(h.calls[0].onRedirect(), null); assert.equal(h.calls[0].timeoutInterval, 20); assert.equal(h.writes.length, 0); h.unchanged();
 });
 
@@ -456,4 +456,17 @@ test('channel opt-in validates enum and writes only the updater preference',()=>
   assert.throws(()=>h.context.configureHunterUpdateChannel('other'));assert.equal(h.writes.length,0);
   h.context.configureHunterUpdateChannel('beta');assert.equal(h.context.hunterUpdateChannel(),'beta');
   assert.deepEqual(h.writes,['/local/uol_hunter_update_channel.json']);
+});
+
+test('manifests come from uol-hunter-releases and its artifact URLs are accepted, lookalikes are not', async () => {
+  const h = harness(); await h.context.checkHunterUpdate();
+  assert.equal(h.calls[0].url, 'https://raw.githubusercontent.com/leosaquetto/uol-hunter-releases/main/releases/stable.json');
+  const base = 'https://raw.githubusercontent.com/leosaquetto/uol-hunter-releases/main/dist/';
+  for (const [file, channel, ok] of [['Hunter.js', 'stable', true], ['Hunter-beta.js', 'beta', true], ['Other.js', 'stable', false],
+    ['Hunter.js?x=1', 'stable', false]]) {
+    const manifest = { ...publication(undefined, channel), artifact: base + file };
+    assert.equal(h.context.hunterValidateUpdateManifest(manifest, channel).status, ok ? 'valid' : 'invalid_manifest', file);
+  }
+  const other = { ...publication(), artifact: base.replace('uol-hunter-releases', 'evil-releases') + 'Hunter.js' };
+  assert.equal(h.context.hunterValidateUpdateManifest(other, 'stable').status, 'invalid_manifest');
 });
