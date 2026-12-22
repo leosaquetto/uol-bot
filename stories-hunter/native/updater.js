@@ -143,7 +143,7 @@ function hunterUpdateChannel() {
 }
 
 function hunterUpdateManifestURL(channel) {
-  return 'https://raw.githubusercontent.com/leosaquetto/uol-bot/main/stories-hunter/releases/' + channel + '.json';
+  return 'https://raw.githubusercontent.com/leosaquetto/uol-hunter-releases/main/releases/' + channel + '.json';
 }
 
 // Explicit Shortcut opt-in; normal openings never change the device channel.
@@ -160,7 +160,7 @@ function hunterValidateUpdateManifest(value, channel) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { status: 'invalid_manifest' };
   if (value.schema !== 1 || value.updaterProtocol !== HUNTER_UPDATE_PROTOCOL) return { status: 'incompatible' };
   if (!['stable', 'beta'].includes(channel) || value.channel !== channel || !hunterVersionParts(value.version) ||
-      typeof value.artifact !== 'string' || !/^https:\/\/raw\.githubusercontent\.com\/leosaquetto\/uol-bot\/[a-f0-9]{40}\/(?:stories-hunter\/dist\/Hunter\.js|scriptable_uol_stories_hunter\.js)$/.test(value.artifact) ||
+      typeof value.artifact !== 'string' || !/^https:\/\/raw\.githubusercontent\.com\/leosaquetto\/(?:uol-bot\/[a-f0-9]{40}\/(?:stories-hunter\/dist\/Hunter\.js|scriptable_uol_stories_hunter\.js)|uol-hunter-releases\/main\/dist\/Hunter(?:-beta)?\.js)$/.test(value.artifact) ||
       !Number.isSafeInteger(value.size) || value.size < 1 || value.size > HUNTER_UPDATE_MAX_BYTES ||
       typeof value.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(value.sha256) ||
       typeof value.publishedAt !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value.publishedAt) ||

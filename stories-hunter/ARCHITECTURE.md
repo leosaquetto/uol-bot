@@ -45,6 +45,12 @@ Na raiz do repositório:
    beta, sem recompilar, e atualiza stable e o espelho legado juntos.
 6. Commitar manifests e espelho; publicar com Git. Conferir CI do SHA publicado,
    manifest remoto, tamanho e SHA-256 do artefato remoto antes da distribuição.
+   Depois do merge, no Mac (usa o `git` já autenticado, sem token novo), com o
+   `dist/Hunter.js` do commit publicado:
+   `node stories-hunter/release.cjs publish-public --channel stable` (e `beta`).
+   Grava `releases/<canal>.json` e `dist/Hunter.js` (beta: `dist/Hunter-beta.js`)
+   em `leosaquetto/uol-hunter-releases`, empurra e confere sha256 e tamanho
+   baixando de volta. O app lê o manifesto desse repositório público.
 7. Executar `node stories-hunter/build.js --code-only`: envia somente o aviso
    dedicado ao updater. Instalação/migração local é explícita, com
    `--code-only --install`; conferir os bytes e o backup antes de usar o aparelho.
