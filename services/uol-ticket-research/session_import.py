@@ -75,8 +75,10 @@ def install(raw, account, directory):
         return {'ok': False, 'error': 'not_logged_in'}
     target = directory / account_session_name(account)
     # Two letters must never be the same Instagram account: the turn would not halve anything.
+    # Only files the monitor reads count: an old backup of this same account is not a second one.
     for other in sorted(directory.glob('session*.json')):
-        if other.name != target.name and stored_user_id(other) == user:
+        if (re.fullmatch(r'session(-[a-z])?\.json', other.name) and other.name != target.name
+                and stored_user_id(other) == user):
             return {'ok': False, 'error': 'same_account_as_' + other.name}
     fd, temporary = tempfile.mkstemp(prefix='.session-import-', dir=directory)
     try:
