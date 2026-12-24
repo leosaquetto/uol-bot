@@ -85,6 +85,7 @@ Em 10/12 a única conta pediu "não sou robô" às 15h29 UTC e o monitor ficou c
 - **Troca imediata:** `auth_required` (inclui o desafio "não sou robô" e sessão inválida) tira só aquela conta por 6 h (suspensão: até 1 h). A outra lê o mesmo sinal no ciclo seguinte (~2 s), e a leitura perdida não gasta uma das 4 tentativas do sinal. O `sourceStatus` só vira `auth_required` quando nenhuma conta pode ler.
 - **Leitura inconclusiva:** se uma conta recebe resposta sem Stories reconhecíveis (por exemplo, só a casca do app), a outra lê o mesmo sinal uma vez, na hora. Se as duas falharem no mesmo sinal, vale a espera comum. 429 nunca passa a vez (o IP é o mesmo).
 - **Volta rápida:** a conta caída tenta uma vez quando chega um sinal novo (atalho do iPhone ou push), no máximo a cada 30 min (`ACCOUNT_PROBE_SECONDS`). Se ler, volta ao revezamento na hora. Importar uma sessão nova (arquivo trocado) também a devolve na hora.
+- **Conta deslogada** (`invalid_session_file`: o Instagram encerrou a sessão e o arquivo ficou sem `sessionid`): resolver pelo app não recupera; só importar a sessão de novo (abaixo). O aviso diz isso.
 - **Avisos:** o supervisor avisa na hora `instagram_auth:<conta>` dizendo qual caiu e qual segue lendo, e "Resolvido" quando ela lê de novo. Com todas caídas, também `instagram_auth` ("nenhum Story é lido"). O resumo do supervisor (`instagramAccounts`) mostra estado, leituras, última leitura, queda e volta de cada conta.
 
 ### Importar a sessão de uma conta

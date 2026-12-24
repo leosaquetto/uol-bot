@@ -42,6 +42,11 @@ class SessionImportTests(unittest.TestCase):
         self.assertEqual(result, {'ok': False, 'error': 'same_account_as_session.json'})
         self.assertFalse((self.dir/'session-b.json').exists())
 
+    def test_an_old_backup_of_the_same_account_does_not_block_a_new_login(self):
+        # 24/12/2026: a renewal backup made the login of account A look like a second letter.
+        (self.dir/'session-before-renewal.private.json').write_bytes(session())
+        self.assertTrue(install(session(), 'a', self.dir)['ok'])
+
     def test_rejects_logged_out_or_invalid_input_without_touching_current_file(self):
         self.assertTrue(install(session(), 'b', self.dir)['ok'])
         before = (self.dir/'session-b.json').read_bytes()
