@@ -143,6 +143,7 @@ import {
   readInstagramStoryJson,
   isInstagramStoryCaption,
 } from "./instagram-story.js";
+import { InstagramRelogin, RELOGIN_BODY_LIMIT } from "./instagram-relogin.js";
 
 const BASE_URL = "https://clube.uol.com.br";
 const LIST_URL = `${BASE_URL}/?order=new`;
@@ -643,6 +644,9 @@ export class UolTelegramShadow extends DurableObject {
       processStory: payload => this.instagramStoryInbox.ingest(payload),
       resumeStory: (key, payload) => this.instagramStoryInbox.resume(key, payload),
     });
+    this.instagramRelogin = new InstagramRelogin({
+      read: key => this.metadataValue(key), write: (key, value) => this.setMetadata(key, value),
+    });
     this.hunterAccess = new HunterAccessRegistry({
       readState: () => this.metadataValue(HUNTER_ACCESS_KEY),
       writeState: value => this.setMetadata(HUNTER_ACCESS_KEY, value),
@@ -791,7 +795,23 @@ export class UolTelegramShadow extends DurableObject {
   }
 
   async recordInstagramMonitorHeartbeat(payload) {
-    return this.instagramStoryInbox.recordMonitorHeartbeat(payload);
+    const result = await this.instagramStoryInbox.recordMonitorHeartbeat(payload);
+    this.instagramRelogin.recordAccounts(payload.accounts);
+    return result;
+  }
+
+  // The owner's phone: account states and a renewed login. Never returns cookies.
+  instagramAccountsAction(proof, body = null) {
+    return this.storageContext.run({ stage: "guard" }, () => {
+      this.hunterAccess.owner(proof);
+      return body ? this.instagramRelogin.submit(body) : this.instagramRelogin.overview();
+    });
+  }
+
+  // The Oracle monitor, already authenticated by its ingest token.
+  instagramReloginMonitor(body = null) {
+    return this.storageContext.run({ stage: "guard" },
+      () => body ? this.instagramRelogin.complete(body) : this.instagramRelogin.next());
   }
 
   ingestStorageUsage(payload) {
@@ -10228,6 +10248,40 @@ export default {
         } catch (error) {
           const failure = hunterAccessFailure(error);
           return jsonResponse({ ok: false, error: failure.error }, failure.status);
+        }
+      }
+      if (url.pathname === "/instagram-accounts" || url.pathname === "/instagram-accounts/session") {
+        const submit = url.pathname.endsWith("/session");
+        if (request.method !== (submit ? "POST" : "GET")) return jsonResponse({ ok: false, error: "method_not_allowed" }, 405);
+        const proof = await hunterAccessProof(request);
+        if (!proof) return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        try {
+          if (submit && !/^application\/json(?:\s*;|$)/i.test(request.headers.get("Content-Type") || "")) return jsonResponse({ ok: false, error: "content_type_invalid" }, 415);
+          return jsonResponse(await stub.instagramAccountsAction(proof,
+            submit ? await readRequestJson(request, RELOGIN_BODY_LIMIT) : null), submit ? 202 : 200);
+        } catch (error) {
+          const code = String(error?.message || "");
+          if (/^instagram_relogin_[a-z_]+$/.test(code)) return jsonResponse({ ok: false, error: code },
+            code === "instagram_relogin_account_unknown" ? 409 : 400);
+          const failure = hunterAccessFailure(error);
+          return jsonResponse({ ok: false, error: failure.error }, failure.status);
+        }
+      }
+      if (url.pathname === "/instagram-relogin") {
+        if (!["GET", "POST"].includes(request.method)) return jsonResponse({ ok: false, error: "method_not_allowed" }, 405);
+        const expected = String(env.INSTAGRAM_STORY_INGEST_TOKEN || "").trim();
+        const authorization = request.headers.get("Authorization") || "";
+        const supplied = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+        if (!expected || !supplied || supplied.length > 4_096 || !(await constantTimeEqual(expected, supplied))) {
+          return jsonResponse({ ok: false, error: "unauthorized" }, 401);
+        }
+        try {
+          return jsonResponse(await stub.instagramReloginMonitor(
+            request.method === "POST" ? await readRequestJson(request, 1024) : null));
+        } catch (error) {
+          const code = String(error?.message || "");
+          return jsonResponse({ ok: false, error: /^instagram_relogin_[a-z_]+$/.test(code) ? code : "instagram_relogin_unavailable" },
+            code === "instagram_relogin_result_invalid" ? 400 : 503);
         }
       }
       if (url.pathname === "/hunter-intake" || url.pathname === "/hunter-intake-status") {

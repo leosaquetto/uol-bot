@@ -302,7 +302,7 @@ class SupervisorTests(unittest.TestCase):
         self.assertIn('Resolvido', ' '.join(str(x.get('message')) for x in self.supervisor.state['outbox']))
         self.assertFalse(self.supervisor.state['incidents']['instagram_auth:b']['active'])
 
-    def test_logged_out_account_asks_for_a_new_login_on_the_mac(self):
+    def test_logged_out_account_asks_for_a_new_login_in_the_app(self):
         bad = self.healthy()
         accounts = self.accounts(a='auth_required')
         accounts['a']['reason'] = 'invalid_session_file'
@@ -310,7 +310,7 @@ class SupervisorTests(unittest.TestCase):
         self.supervisor.run_once(bad)
         text = self.sent[0]['message']
         self.assertIn('conta A deslogou', text)
-        self.assertIn('login dela de novo no Mac', text)
+        self.assertIn('Entre de novo no saquettoOS', text)
         self.assertNotIn('pediu verificação', text)
 
     def test_all_accounts_down_also_says_no_story_is_read(self):

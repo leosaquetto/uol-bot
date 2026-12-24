@@ -22,6 +22,7 @@ import urllib.request
 from instagram import InstagramClient, NoRedirect, SessionError, safe_media_url
 from trial import atomic_json, timestamp
 from push_signals import PushSignals, proof_key
+import relogin
 
 INGEST_URL = 'https://uol-telegram-shadow-pilot.leosaquetto.workers.dev/ingest-instagram-story'
 HEARTBEAT_URL = 'https://uol-telegram-shadow-pilot.leosaquetto.workers.dev/instagram-monitor-heartbeat'
@@ -241,6 +242,7 @@ class Monitor:
         self.init_accounts()
         self._committed_changes = self.db.total_changes
         self._next_checkpoint = 0
+        self._next_relogin = 0
         self._next_coverage_refresh = 0
         self._signals = None
         self.validate_local_session()
@@ -916,10 +918,52 @@ class Monitor:
                 self.db.execute('UPDATE outbox SET payload=? WHERE key=?',(json.dumps(payload),key))
         self.save()
 
+    def account_summary(self):
+        """What the phone shows about each account: logged out and last good read."""
+        summary = {}
+        for account in self.account_ids():
+            entry = self.state['instagramAccounts'][account]
+            summary[account] = {'loggedOut': entry.get('status') == 'auth_required',
+                                'lastSuccessAt': entry.get('lastSuccessAt')}
+        return summary
+
+    def check_relogin(self, exchange=relogin.exchange, apply=relogin.apply_login):
+        """At most once a minute: a login the owner made on the phone."""
+        now = self.clock()
+        if now < self._next_relogin:
+            return
+        self._next_relogin = now + relogin.PERIOD
+        # A 429 wait is shared by the accounts: leave the login waiting instead of testing it now.
+        if self.state.get('retryCause') != 'auth' and now < self.state.get('retryNotBefore', 0):
+            return
+        answer = exchange(self.config)
+        request = (answer or {}).get('request')
+        if not request:
+            return
+        account = request.get('account')
+        if account not in self.account_ids():
+            error = 'install_failed'
+        else:
+            try:
+                error = apply(self.directory, account, self.session_path(account), request.get('cookies'))
+            except Exception:
+                error = 'install_failed'
+        if not error:
+            self.state['instagramAccounts'][account].update(
+                status='active', blockedUntil=0, reason='', lastSuccessAt=clock_timestamp(now),
+                recoveredAt=clock_timestamp(now))
+            self.state['instagramAccounts'][account].pop('sessionFingerprint', None)
+            # The phone hears it with the next heartbeat, without waiting 15 minutes.
+            self.state['lastHeartbeatEpoch'] = 0
+            self.save()
+        exchange(self.config, {'id': request.get('id'), 'ok': not error, 'error': error})
+
     def publish_health(self, send=heartbeat):
         now = self.clock()
         status = self.state['sourceStatus']
+        logged_out = sorted(a for a, v in self.account_summary().items() if v['loggedOut'])
         if (status == self.state.get('lastHeartbeatStatus')
+                and logged_out == self.state.get('lastHeartbeatLoggedOut', [])
                 and now - self.state.get('lastHeartbeatEpoch', 0) < 900):
             return
         if now < self.state.get('healthRetryAt', 0):
@@ -938,9 +982,10 @@ class Monitor:
             'owner_mismatch': 'malformed_story_payload'}.get(payload['reason'], payload['reason'])
         # Current Worker accepts and ignores additive fields; its public contract stays intact.
         payload.update(coverage=self.state.get('coverage', {}), pushReceiver=self.state.get('pushReceiver', {}),
-                       localSessionValidation=self.state['localSessionValidation'])
+                       localSessionValidation=self.state['localSessionValidation'],
+                       accounts=self.account_summary())
         if send(self.config, payload):
-            self.state.update(lastHeartbeatStatus=status, lastHeartbeatEpoch=now,
+            self.state.update(lastHeartbeatStatus=status, lastHeartbeatEpoch=now, lastHeartbeatLoggedOut=logged_out,
                               healthRetryAt=0, remoteHealthPublished=True)
         else:
             self.state.update(healthRetryAt=now+300, remoteHealthPublished=False)
@@ -1033,6 +1078,8 @@ def run(directory, config_path, once=False):
                                   'requests': 0, 'duration_ms': 0, 'body_bytes': 0, 'stories': []}
                     monitor.record(result)
                 monitor.flush()
+                if not once and config.get('phoneRelogin', True):
+                    monitor.check_relogin()
                 monitor.publish_health()
                 monitor.loop_checkpoint()
                 if once:
