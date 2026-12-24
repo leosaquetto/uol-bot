@@ -471,13 +471,19 @@ class Supervisor:
             for key, value in accounts.items():
                 if value.get('status') != 'auth_required':
                     continue
-                fell = ('foi suspensa' if value.get('reason') == 'account_suspended'
+                reason = value.get('reason')
+                fell = ('foi suspensa' if reason == 'account_suspended'
+                        else 'deslogou' if reason == 'invalid_session_file'
                         else 'pediu verificação (por exemplo, "não sou robô")')
                 follow = ('A ' + ' e a '.join(account_label(item) for item in up) + ' segue lendo os Stories sozinha. '
                           if up else 'Nenhuma conta está lendo os Stories agora; confira-os à mão. ')
+                # A lost login never comes back by itself: only a new import restores the session.
+                action = ('Faça o login dela de novo no Mac (peça a um agente "login da ' + account_label(key)
+                          + ' do Instagram"); entrar pelo iPhone não resolve.' if reason == 'invalid_session_file' else
+                          'Resolva no app do Instagram com ela: no próximo aviso do atalho (no máximo a cada 30 min) '
+                          'ela tenta de novo e volta ao revezamento.')
                 add('instagram_auth:' + key, 'Instagram: a ' + account_label(key) + ' ' + fell + '. ' + follow
-                    + 'Resolva no app do Instagram com ela: no próximo aviso do atalho (no máximo a cada 30 min) '
-                    'ela tenta de novo e volta ao revezamento.', True)
+                    + action, True)
         if status.get('sourceStatus') == 'auth_required' and len(accounts) > 1:
             add('instagram_auth', 'Instagram: todas as contas que leem os Stories caíram. Nenhum Story é lido até uma '
                 'voltar; confira os Stories à mão.', True)
