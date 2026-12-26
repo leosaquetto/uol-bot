@@ -364,7 +364,8 @@ class MonitorTests(unittest.TestCase):
         failed=self.result();failed.update(status='auth_required',reason='login_payload',stories=[])
         self.m.record(failed);self.m.publish_health(report)
         self.assertEqual(sent[-1]['sourceStatus'],'auth_required')
-        self.assertEqual(set(sent[-1]),{'sourceStatus','observedAt','lastSuccessAt','reason','coverage','pushReceiver','localSessionValidation'})
+        self.assertEqual(set(sent[-1]),{'sourceStatus','observedAt','lastSuccessAt','reason','coverage','pushReceiver','localSessionValidation','accounts'})
+        self.assertEqual(sent[-1]['accounts']['a']['loggedOut'],True)
         self.m.record(self.result());self.m.publish_health(report)
         self.assertEqual(len(sent),3)
 

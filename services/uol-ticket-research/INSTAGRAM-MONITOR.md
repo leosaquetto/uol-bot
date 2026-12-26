@@ -100,7 +100,11 @@ O script abre o Google Chrome com um perfil vazio e temporário, com DevTools s�
 
 ## Arquivos e operação
 
-Código no Oracle: `/opt/uol-instagram-monitor/{instagram.py,monitor.py,trial.py,session_import.py}`. `trial.py` fornece utilitários privados ao monitor; o ensaio de 72 horas não é executado por esta unidade.
+## Entrar de novo pelo iPhone (24/12/2026)
+
+No saquettoOS, Clube UOL → Contas do Instagram, o aparelho com papel `owner` vê cada conta (lendo ou deslogada, última leitura) e entra de novo. O app envia só os cookies do login ao Worker (`POST /instagram-accounts/session`), que os guarda por no máximo 30 minutos. O monitor busca a cada 60 s (`/instagram-relogin`, token de ingest), usa o user-agent e os cabeçalhos que já tinha, lê os Stories com a sessão nova e só então troca o arquivo; depois o Worker apaga os cookies. Recusa: outra conta na mesma letra, a mesma conta nas duas letras, sessão que não lê. Teste de 24/12: login feito num WebKit com user-agent de iPhone leu 5 Stories da Oracle com a identidade de computador. `phoneRelogin: false` no `config.json` desliga.
+
+Código no Oracle: `/opt/uol-instagram-monitor/{instagram.py,monitor.py,trial.py,session_import.py,relogin.py}`. `trial.py` fornece utilitários privados ao monitor; o ensaio de 72 horas não é executado por esta unidade.
 
 Estado em `/var/lib/uol-instagram-monitor` (0700, usuário próprio): `session.json` (e `session-b.json` da segunda conta), `config.json`, `monitor.sqlite`, `status.json` e `monitor.lock`. Arquivos de sessão e configuração são 0600. O token de ingest só permite as rotas Instagram, não administração ou resgate. URLs assinadas da mídia ficam apenas no armazenamento privado; relatórios e recibos não as retornam.
 
