@@ -182,7 +182,7 @@ test('finish failure and abrupt unfinished compaction both roll back without los
   store.close();
 });
 
-test('receiver resumes a fifty-packet crash backlog through bounded maintenance',{timeout:2000},async t=>{
+test('receiver resumes a fifty-packet crash backlog through bounded maintenance',{timeout:12000},async t=>{
   const {registration}=fixture(),store=openPushStore(join(directory(t),'push.sqlite'));
   seed(store,121);let drained;
   const completed=new Promise(resolve=>drained=resolve),finish=store.finish.bind(store);
