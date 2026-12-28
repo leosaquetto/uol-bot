@@ -2,14 +2,16 @@ name: PR com responsável
 # Leo, 28/12/2026: PR aberto sem etiqueta de dono (dono:<agente>) nem de ambiente externo é percebido na hora.
 # Não reprova nem segura mescla: marca o PR com "sem-responsavel" e o porteiro do Grupo passa o caso a um agente livre.
 # O mesmo arquivo vive no leo-desk (com o teste), leo-remote, uol-bot e saquettoOS: mude primeiro no leo-desk.
-# `pull_request_target`: roda a versão da main mesmo com conflito, e nunca baixa nem executa código do PR.
+# Repositório público: o GitHub bloqueia `pull_request_target` aqui, então o gatilho é `pull_request`, e PR de cópia de
+# fora (fork) é pulado: a chave dele não marca nada. É a única diferença para os outros três. Nunca baixa código do PR.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, ready_for_review, labeled, unlabeled, edited]
 permissions:
   pull-requests: write
 jobs:
   responsavel:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [contabo-leve]  # máquina leve: nunca a do teste pesado (Leo, 20/12/2026)
     timeout-minutes: 3
     steps:
@@ -25,6 +27,9 @@ jobs:
             const nomes = pr.labels.map((l) => l.name);
             const marcado = nomes.includes(MARCA);
             let tem = nomes.some((n) => /^(?:dono:[\w-]+|(?:ambiente:)?externo)$/i.test(n));
+            // Subida de versão do Leo Remote: quem abre, acompanha e mescla é o atualizador do Leo Desk, não um agente.
+            const daqui = pr.head.repo?.full_name === `${context.repo.owner}/${context.repo.repo}`;
+            tem ||= daqui && /^release\/desk-\d+-\d+-\d+$/.test(pr.head.ref);
             // O corpo já diz que é sessão externa: falta só a etiqueta, então ela entra sozinha.
             if (pr.state === "open" && !tem && /(?:^|\n)[ \t>*_-]*(?:Ambiente externo|Sess[aã]o externa):[ \t]*[^\s]/i.test(pr.body ?? "")) {
               await github.rest.issues.addLabels({ ...alvo, labels: ["ambiente:externo"] });
